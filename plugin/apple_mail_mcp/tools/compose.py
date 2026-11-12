@@ -38,6 +38,95 @@ _COMPOSE_FONT_STYLE = (
     "sans-serif; font-size: 13px;"
 )
 
+# Returned by the reply/forward scripts instead of a confirmation when the
+# compose window never got keyboard focus or never appeared. At that point
+# nothing was pasted, sent or saved, and the window the script opened is closed
+# unsaved. Callers turn these into an error rather than guessing.
+_NO_FOCUS_MARKER = "AMMCP_NO_FOCUS"
+_NO_WINDOW_MARKER = "AMMCP_NO_WINDOW"
+
+
+def _window_snapshot_script(var="priorWindowIds"):
+    """AppleScript (inside `tell application "Mail"`) that records the ids of
+    all windows open right now, so the window a reply/forward opens can be told
+    apart from windows the user already had."""
+    return f"set {var} to id of every window"
+
+
+def _await_new_window_script(prior_var="priorWindowIds", id_var="composeWindowId"):
+    """AppleScript (inside `tell application "Mail"`) that waits for the window
+    that `reply/forward ... with opening window` opened and stores its id in
+    `id_var`. Polls instead of sleeping a fixed time; raises `_NO_WINDOW_MARKER`
+    when no new window shows up."""
+    return f"""set {id_var} to missing value
+            repeat 40 times
+                repeat with candidateWindow in (every window)
+                    set candidateId to id of candidateWindow
+                    if {prior_var} does not contain candidateId then
+                        set {id_var} to candidateId
+                        exit repeat
+                    end if
+                end repeat
+                if {id_var} is not missing value then exit repeat
+                delay 0.1
+            end repeat
+            if {id_var} is missing value then error "{_NO_WINDOW_MARKER}" """
+
+
+def _await_window_focus_script(id_var="composeWindowId"):
+    """AppleScript (inside `tell application "Mail"`) that waits until Mail is
+    frontmost AND its front window is the one stored in `id_var`, raising
+    `_NO_FOCUS_MARKER` otherwise. The paste is a blind Cmd+V, so it must only
+    fire when the keystroke is guaranteed to land in this window."""
+    return f"""set hasFocus to false
+            set focusWaited to 0
+            repeat until hasFocus or (focusWaited is greater than or equal to 40)
+                tell application "System Events"
+                    try
+                        set frontmost of process "Mail" to true
+                    end try
+                    set mailInFront to (frontmost of process "Mail")
+                end tell
+                try
+                    if (id of window 1) is not {id_var} then set index of (window id {id_var}) to 1
+                    set hasFocus to mailInFront and ((id of window 1) is {id_var})
+                end try
+                if not hasFocus then
+                    delay 0.1
+                    set focusWaited to focusWaited + 1
+                end if
+            end repeat
+            if not hasFocus then error "{_NO_FOCUS_MARKER}" """
+
+
+def _close_own_window_script(id_var="composeWindowId"):
+    """AppleScript that discards the compose window this script opened and
+    nothing else. Closing by id (never `window 1`) means a window the user
+    already had open can't be hit."""
+    return f"""if {id_var} is not missing value then
+                try
+                    close (window id {id_var}) saving no
+                end try
+            end if"""
+
+
+def _compose_window_failure(output_text, action):
+    """Map a no-window / no-focus marker from a reply or forward script to an
+    error message, or return None when the output is a normal result."""
+    output_text = output_text or ""
+    if _NO_FOCUS_MARKER in output_text:
+        return (
+            f"Error: Mail could not be brought to the front, so the {action} "
+            "text could not be inserted. Nothing was sent or saved. Unlock the "
+            "screen and retry."
+        )
+    if _NO_WINDOW_MARKER in output_text:
+        return (
+            f"Error: Mail did not open a {action} window. Nothing was sent or "
+            "saved."
+        )
+    return None
+
 
 def _split_addresses(value):
     """Return trimmed recipient addresses preserving order."""
@@ -725,6 +814,11 @@ def reply_to_email(
     reply_body = _strip_cdata_wrappers(reply_body) or ""
     body_html = _strip_cdata_wrappers(body_html)
 
+    # An empty body would put an empty reply (just Mail's quote) into the
+    # thread, so refuse before any window is opened.
+    if not reply_body.strip() and not (body_html or "").strip():
+        return "Error: 'reply_body' is empty. Refusing to create a reply without text."
+
     sender_override, sender_error = _validate_from_address(account, from_address)
     if sender_error:
         return sender_error
@@ -851,9 +945,7 @@ def reply_to_email(
         header_text = "SAVING REPLY AS DRAFT"
         post_paste_action = """
                 delay 0.5
-                tell application "Mail"
-                    close window 1 saving yes
-                end tell"""
+                close (window id composeWindowId) saving yes"""
         success_text = "Reply saved as draft!"
 
     draft_snapshot_script = ""
@@ -877,10 +969,12 @@ def reply_to_email(
                 set draftSnapshotOK to true
             end try
         """
+        # Close by the id of the window this script opened, never `window 1`:
+        # that may be a window the user already had open.
         post_paste_action = """
                 set savedReplySubject to subject of replyMessage
                 delay 0.5
-                close window 1 saving yes
+                close (window id composeWindowId) saving yes
         """
         # New candidates are grouped by RFC Message-ID: Gmail can leave
         # several autosave/sync copies of one draft, all sharing a
@@ -937,6 +1031,7 @@ use scripting additions
 tell application "Mail"
     set outputText to "{header_text}" & return & return
 
+    set composeWindowId to missing value
     try
         -- Read reply body from temp file (for output text only)
         {read_body_script}
@@ -966,9 +1061,11 @@ tell application "Mail"
             -- Snapshot before creation, since Mail may autosave the reply.
             {draft_snapshot_script}
 
-            -- Create reply
+            -- Create reply. Remember which windows exist first, so the reply's
+            -- own window can be identified (and closed) by id later.
+            {_window_snapshot_script()}
             {reply_command}
-            delay 0.5
+            {_await_new_window_script()}
 
             {sender_script}
 
@@ -995,22 +1092,18 @@ tell application "Mail"
             -- scriptable `content` property, so reading it always returns the pre-paste
             -- value (verified empirically — it reports 0 chars even after a successful
             -- paste). A content-read-back guard would therefore false-fail every send.
-            -- Instead we make the paste deterministic by polling until Mail is genuinely
-            -- frontmost (re-asserting focus each iteration) before issuing the keystroke.
+            -- Instead we make the paste deterministic: poll until Mail is frontmost
+            -- AND its front window is THIS reply (re-asserting focus each iteration).
+            -- If that never happens, raise instead of pasting: the handler below
+            -- closes the reply unsaved and nothing is sent.
             set visible of replyMessage to true
             activate
 
+            {_await_window_focus_script()}
+
+            -- settle delay so the compose window's body holds keyboard focus
+            delay 0.8
             tell application "System Events"
-                set focusWaited to 0
-                repeat until (frontmost of process "Mail") or (focusWaited is greater than or equal to 40)
-                    try
-                        set frontmost of process "Mail" to true
-                    end try
-                    delay 0.1
-                    set focusWaited to focusWaited + 1
-                end repeat
-                -- settle delay so the compose window's body holds keyboard focus
-                delay 0.8
                 tell process "Mail"
                     keystroke "v" using command down
                 end tell
@@ -1055,7 +1148,15 @@ tell application "Mail"
                 {cleanup_script}
                 {html_cleanup_script}
             end try
-            set outputText to "Error: " & errMsg & return & "Please check that the account name is correct and the email exists."
+            -- Discard a half-built reply, but only the window this script opened.
+            {_close_own_window_script()}
+            if errMsg contains "{_NO_FOCUS_MARKER}" then
+                set outputText to "{_NO_FOCUS_MARKER}"
+            else if errMsg contains "{_NO_WINDOW_MARKER}" then
+                set outputText to "{_NO_WINDOW_MARKER}"
+            else
+                set outputText to "Error: " & errMsg & return & "Please check that the account name is correct and the email exists."
+            end if
         end try
     end tell
 
@@ -1083,6 +1184,9 @@ tell application "Mail"
             stderr = result.stderr.decode("utf-8", errors="replace").strip()
             return f"Error in reply: {stderr}"
         output_text = result.stdout.decode("utf-8", errors="replace").strip()
+        window_failure = _compose_window_failure(output_text, "reply")
+        if window_failure:
+            return window_failure
         # Checking for the absence of "Error" is not enough: "No email found
         # matching: <keyword>" is also a failure to reach a saved draft, and
         # does not start with "Error" either. `success_text` is the one
@@ -1431,7 +1535,12 @@ def forward_email(
         fwd_html_paste_script = f"""
                 set visible of forwardMessage to true
                 activate
-                delay 1.5
+
+                -- The paste is a blind Cmd+V: only fire it once Mail is
+                -- frontmost and its front window is THIS forward. Otherwise
+                -- raise, and the handler below closes the forward unsent.
+                {_await_window_focus_script()}
+                delay 0.8
 
                 -- Place the prepended note on the clipboard as RTF (rendered)
                 -- plus a plain-text fallback, instead of raw HTML source which
@@ -1473,6 +1582,7 @@ use scripting additions
     script = f'''{use_frameworks}
 tell application "Mail"
     set outputText to "FORWARDING EMAIL" & return & return
+    set composeWindowId to missing value
 
     try
         set targetAccount to account "{safe_account}"
@@ -1507,8 +1617,11 @@ tell application "Mail"
             set messageSender to sender of foundMessage
             set messageDate to date received of foundMessage
 
-            -- Create forward
+            -- Create forward. Remember which windows exist first, so the
+            -- forward's own window can be identified (and closed) by id.
+            {_window_snapshot_script()}
             set forwardMessage to forward foundMessage with opening window
+            {_await_new_window_script()}
 
             {sender_script}
 
@@ -1553,6 +1666,10 @@ tell application "Mail"
                 {fwd_html_cleanup_script}
             end try
             {fwd_clipboard_restore_on_error}
+            -- Discard a half-built forward, but only the window this script opened.
+            {_close_own_window_script()}
+            if errMsg contains "{_NO_FOCUS_MARKER}" then return "{_NO_FOCUS_MARKER}"
+            if errMsg contains "{_NO_WINDOW_MARKER}" then return "{_NO_WINDOW_MARKER}"
             return "Error: " & errMsg
         end try
 
@@ -1573,9 +1690,10 @@ tell application "Mail"
             if result.returncode != 0:
                 stderr = result.stderr.decode("utf-8", errors="replace").strip()
                 return f"Error forwarding email: {stderr}"
-            return result.stdout.decode("utf-8", errors="replace").strip()
+            output_text = result.stdout.decode("utf-8", errors="replace").strip()
         else:
-            return run_applescript(script)
+            output_text = run_applescript(script)
+        return _compose_window_failure(output_text, "forward") or output_text
     except subprocess.TimeoutExpired:
         return "Error: Forward script timed out"
     except TimeoutError:

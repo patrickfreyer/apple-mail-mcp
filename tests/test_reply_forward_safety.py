@@ -1,0 +1,292 @@
+"""Behavior tests for the safety guards of reply_to_email and forward_email.
+
+osascript is mocked at the process boundary: each test feeds the tool the
+stdout (or failure) a real run would produce and asserts what the tool returns
+and which follow-up calls it makes. The guards that live inside the
+AppleScript itself (window-id tracking, focus polling) can't run without
+Mail.app; the last class pins their structure and the macOS-side check is
+described in the PR.
+"""
+
+import glob
+import os
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+from apple_mail_mcp.tools import compose as compose_tools
+
+NO_FOCUS = compose_tools._NO_FOCUS_MARKER
+NO_WINDOW = compose_tools._NO_WINDOW_MARKER
+
+
+def _completed(stdout="", returncode=0, stderr=""):
+    result = MagicMock()
+    result.returncode = returncode
+    result.stdout = stdout.encode("utf-8")
+    result.stderr = stderr.encode("utf-8")
+    return result
+
+
+def _reply(**kwargs):
+    params = dict(
+        account="Work", subject_keyword="Budget", reply_body="Thanks!", mode="send"
+    )
+    params.update(kwargs)
+    return compose_tools.reply_to_email(**params)
+
+
+def _temp_leftovers(prefix):
+    return set(glob.glob(os.path.join(tempfile.gettempdir(), prefix + "*")))
+
+
+class ReplyEmptyBodyTests(unittest.TestCase):
+    def test_blank_body_is_refused_without_touching_mail(self):
+        for body in ("", "   \n\t "):
+            with self.subTest(body=body):
+                with patch(
+                    "apple_mail_mcp.tools.compose.subprocess.run"
+                ) as mock_run:
+                    result = _reply(reply_body=body)
+                self.assertTrue(result.startswith("Error:"))
+                self.assertIn("empty", result)
+                mock_run.assert_not_called()
+
+    def test_cdata_only_body_counts_as_empty(self):
+        with patch("apple_mail_mcp.tools.compose.subprocess.run") as mock_run:
+            result = _reply(reply_body="<![CDATA[  ]]>")
+        self.assertTrue(result.startswith("Error:"))
+        mock_run.assert_not_called()
+
+    def test_html_body_alone_is_enough(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed("Reply opened in Mail for review."),
+        ) as mock_run:
+            result = _reply(reply_body="", body_html="<p>Hi</p>", mode="open")
+        mock_run.assert_called_once()
+        self.assertIn("opened", result)
+
+    def test_blank_html_and_blank_plain_is_refused(self):
+        with patch("apple_mail_mcp.tools.compose.subprocess.run") as mock_run:
+            result = _reply(reply_body=" ", body_html="  ")
+        self.assertTrue(result.startswith("Error:"))
+        mock_run.assert_not_called()
+
+
+class ReplyWindowFailureTests(unittest.TestCase):
+    def test_mail_not_in_front_refuses_instead_of_sending(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed(NO_FOCUS),
+        ):
+            result = _reply(mode="send")
+        self.assertTrue(result.startswith("Error:"))
+        self.assertIn("front", result)
+        self.assertIn("Nothing was sent or saved", result)
+        self.assertNotIn("sent successfully", result)
+        self.assertNotIn(NO_FOCUS, result)
+
+    def test_no_focus_in_draft_mode_skips_draft_verification(self):
+        with (
+            patch(
+                "apple_mail_mcp.tools.compose.subprocess.run",
+                return_value=_completed(NO_FOCUS),
+            ),
+            patch("apple_mail_mcp.tools.compose.get_email_source") as mock_source,
+        ):
+            result = _reply(mode="draft")
+        self.assertTrue(result.startswith("Error:"))
+        self.assertNotIn("Status: VERIFIED", result)
+        mock_source.assert_not_called()
+
+    def test_no_focus_does_not_fall_back_to_a_plain_quote(self):
+        # The refusal must be the only osascript call: no second script that
+        # rebuilds the quote with a hardcoded header.
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed(NO_FOCUS),
+        ) as mock_run, patch(
+            "apple_mail_mcp.tools.compose.run_applescript"
+        ) as mock_applescript:
+            _reply(mode="draft")
+        self.assertEqual(mock_run.call_count, 1)
+        mock_applescript.assert_not_called()
+
+    def test_reply_window_that_never_opens_is_reported(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed(NO_WINDOW),
+        ):
+            result = _reply(mode="send")
+        self.assertTrue(result.startswith("Error:"))
+        self.assertIn("did not open a reply window", result)
+        self.assertNotIn(NO_WINDOW, result)
+
+    def test_temp_files_are_removed_on_refusal(self):
+        before = _temp_leftovers("mail_reply_")
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed(NO_FOCUS),
+        ):
+            _reply()
+        self.assertEqual(_temp_leftovers("mail_reply_") - before, set())
+
+    def test_osascript_failure_is_an_error_not_a_success(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed(returncode=1, stderr="Mail got an error"),
+        ):
+            result = _reply()
+        self.assertTrue(result.startswith("Error in reply:"))
+        self.assertIn("Mail got an error", result)
+
+    def test_timeout_is_an_error(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            side_effect=subprocess.TimeoutExpired("osascript", 30),
+        ):
+            result = _reply()
+        self.assertEqual(result, "Error: Reply script timed out")
+
+    def test_normal_result_passes_through_unchanged(self):
+        stdout = "SENDING REPLY\n\nReply sent successfully!\nTo: a@example.com"
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed(stdout),
+        ):
+            result = _reply(mode="send")
+        self.assertEqual(result, stdout)
+
+    def test_unrelated_error_text_is_not_mistaken_for_a_marker(self):
+        stdout = "Error: Can't get mailbox \"Foo\"."
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed(stdout),
+        ):
+            result = _reply()
+        self.assertEqual(result, stdout)
+
+    def test_read_only_still_refuses_send_before_any_window_work(self):
+        with (
+            patch("apple_mail_mcp.tools.compose.server.READ_ONLY", True),
+            patch("apple_mail_mcp.tools.compose.subprocess.run") as mock_run,
+        ):
+            result = _reply(mode="send")
+        self.assertIn("read-only", result)
+        mock_run.assert_not_called()
+
+
+class ForwardWindowFailureTests(unittest.TestCase):
+    def _forward(self, **kwargs):
+        params = dict(account="Work", subject_keyword="Budget", to="b@example.com")
+        params.update(kwargs)
+        return compose_tools.forward_email(**params)
+
+    def test_note_is_not_pasted_or_sent_when_mail_has_no_focus(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed(NO_FOCUS),
+        ):
+            result = self._forward(message="FYI")
+        self.assertTrue(result.startswith("Error:"))
+        self.assertIn("Nothing was sent or saved", result)
+        self.assertNotIn("forwarded successfully", result)
+        self.assertNotIn(NO_FOCUS, result)
+
+    def test_forward_window_that_never_opens_is_reported(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.run_applescript", return_value=NO_WINDOW
+        ):
+            result = self._forward()
+        self.assertTrue(result.startswith("Error:"))
+        self.assertIn("did not open a forward window", result)
+
+    def test_temp_file_is_removed_on_refusal(self):
+        before = _temp_leftovers("mail_fwd_html_")
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed(NO_FOCUS),
+        ):
+            self._forward(message="FYI")
+        self.assertEqual(_temp_leftovers("mail_fwd_html_") - before, set())
+
+    def test_normal_result_passes_through_unchanged(self):
+        stdout = "FORWARDING EMAIL\n\nEmail forwarded successfully."
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed(stdout),
+        ):
+            self.assertEqual(self._forward(message="FYI"), stdout)
+        with patch(
+            "apple_mail_mcp.tools.compose.run_applescript", return_value=stdout
+        ):
+            self.assertEqual(self._forward(), stdout)
+
+    def test_read_only_still_refuses(self):
+        with (
+            patch("apple_mail_mcp.tools.compose.server.READ_ONLY", True),
+            patch("apple_mail_mcp.tools.compose.subprocess.run") as mock_run,
+        ):
+            result = self._forward(message="FYI")
+        self.assertIn("read-only", result)
+        mock_run.assert_not_called()
+
+
+class ComposeScriptStructureTests(unittest.TestCase):
+    """Pins the order and scoping of the guards inside the generated script.
+
+    These assert the script text and are NOT proof the guards work in Mail;
+    they only stop a refactor from silently dropping them.
+    """
+
+    def _reply_script(self, mode):
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed("x"),
+        ) as mock_run, patch(
+            "apple_mail_mcp.tools.compose.get_email_source",
+            return_value="Error: n/a",
+        ):
+            _reply(mode=mode)
+        return mock_run.call_args.kwargs["input"].decode("utf-8")
+
+    def test_reply_never_closes_window_1(self):
+        for mode in ("send", "draft", "open"):
+            with self.subTest(mode=mode):
+                self.assertNotIn("window 1 saving", self._reply_script(mode))
+
+    def test_draft_reply_closes_its_own_window_by_id(self):
+        script = self._reply_script("draft")
+        self.assertIn("close (window id composeWindowId) saving yes", script)
+
+    def test_reply_focus_check_precedes_paste_and_send(self):
+        script = self._reply_script("send")
+        focus = script.index(NO_FOCUS)
+        paste = script.index('keystroke "v"')
+        send = script.index("send replyMessage")
+        self.assertLess(focus, paste)
+        self.assertLess(paste, send)
+
+    def test_forward_focus_check_precedes_paste_and_send(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed("x"),
+        ) as mock_run:
+            compose_tools.forward_email(
+                account="Work",
+                subject_keyword="Budget",
+                to="b@example.com",
+                message="FYI",
+            )
+        script = mock_run.call_args.kwargs["input"].decode("utf-8")
+        self.assertLess(script.index(NO_FOCUS), script.index('keystroke "v"'))
+        self.assertLess(
+            script.index('keystroke "v"'), script.index("send forwardMessage")
+        )
+        self.assertNotIn("delay 1.5", script)
+
+
+if __name__ == "__main__":
+    unittest.main()
