@@ -1567,6 +1567,14 @@ class ReplyWindowTargetingTests(unittest.TestCase):
         on_error = script.index("on error", close)
         self.assertLess(on_error, script.index("save replyMessage"))
 
+    def test_unidentified_window_error_skips_the_account_name_hint(self):
+        script = self._render(mode="send")
+        handler = script[script.index("on error errMsg"):]
+        self.assertLess(
+            handler.index('if errMsg starts with "Could not identify the reply\'s own window" then'),
+            handler.index("Please check that the account name is correct"),
+        )
+
     def test_send_and_open_do_not_close_any_window(self):
         for mode in ("send", "open"):
             with self.subTest(mode=mode):

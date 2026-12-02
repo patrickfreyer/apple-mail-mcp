@@ -764,7 +764,7 @@ def _draft_saved_lines(success_text: str) -> str:
 # Everything after (raising it for the paste, closing it to save a draft)
 # targets that id, never `window 1`, which is whatever Mail window is in front
 # and may be the user's (#157). If the reply's window can't be told apart,
-# stop before pasting: nothing is pasted, saved or sent.
+# stop before pasting: nothing is pasted or sent.
 _REPLY_WINDOW_SNAPSHOT_SCRIPT = """
             set priorWindowIDs to {}
             try
@@ -790,7 +790,7 @@ _REPLY_WINDOW_CAPTURE_SCRIPT = """
             end repeat
             if (count of newWindowIDs) is 1 then set replyWindowID to item 1 of newWindowIDs
             if replyWindowID is missing value then
-                error "Could not identify the reply's own window (" & (count of newWindowIDs) & " new Mail windows appeared), so nothing was pasted, saved or sent. If a reply window is open in Mail, review or close it there."
+                error "Could not identify the reply's own window (" & (count of newWindowIDs) & " new Mail windows appeared), so the body was not pasted and nothing was sent. An empty reply window may be left open in Mail (and Mail may autosave it to Drafts); review or close it there."
             end if
 """
 
@@ -1250,7 +1250,11 @@ tell application "Mail"
                 {cleanup_script}
                 {html_cleanup_script}
             end try
-            set outputText to "Error: " & errMsg & return & "Please check that the account name is correct and the email exists."
+            if errMsg starts with "Could not identify the reply's own window" then
+                set outputText to "Error: " & errMsg
+            else
+                set outputText to "Error: " & errMsg & return & "Please check that the account name is correct and the email exists."
+            end if
         end try
     end tell
 
