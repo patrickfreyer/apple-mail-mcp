@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.4.0] - 2026-11-25
+## [3.4.0] - 2026-12-02
 
-Prepares the plugin for the Claude plugin directory. Also includes windowless, id-addressed drafts, forward draft/open modes, faster bounded `body_text` search, trash by message id and Codex setup docs.
+Prepares the plugin for the Claude plugin directory. Also includes reply drafts that no longer close the frontmost Mail window, windowless, id-addressed drafts, forward draft/open modes, faster bounded `body_text` search, trash by message id and Codex setup docs.
 
 ### Added
 - Every tool now carries MCP safety annotations (`title`, `readOnlyHint`,
@@ -38,6 +38,7 @@ Prepares the plugin for the Claude plugin directory. Also includes windowless, i
 - Docs: README setup instructions for Codex (CLI, desktop app and IDE extension) via `codex mcp add` or `~/.codex/config.toml` (#142 by @YassineElbouchaibi).
 
 ### Fixed
+- `reply_to_email` no longer acts on `window 1`, which is whichever Mail window is in front. In draft mode it closed that window to save the reply, so when Mail wasn't frontmost it could close one of your windows and leave the reply open and unsaved. It now notes which windows were open before replying, takes the one new window as the reply's, raises that window before pasting the body and, in draft mode, closes that window to save. If it can't tell which window is the reply's, it stops before pasting, sends nothing and says an empty reply window may be left open (#157, reported by @fredrikmindnes).
 - `search_emails(mailbox="All")` now skips the system folders (Trash, Junk, Sent, Drafts, ...) correctly: the exclusion list compared a repeat reference instead of its value, so nothing was ever skipped (#141 by @YassineElbouchaibi).
 - `search_emails` and `get_email_thread` resolve a specific mailbox through the shared helper, so localized inbox names (e.g. "Boîte de réception", "Posteingang") and nested paths like `Archives/2026` work (#140 by @YassineElbouchaibi).
 - `compose_email(mode="draft")` (plain text) and `manage_drafts(action="create")` now save the hidden message with `save` and report the new draft's id. The draft mode used to run `close window 1 saving yes`, but the message has no window, so that acted on whichever Mail window was in front; `create` had no save step and left it to Mail autosaving. Neither opens a window now, and both claim success only once the new draft is found in Drafts; otherwise they say the save is not verified, so an agent checks Drafts before retrying. With `body_html`, `compose_email` still needs a compose window to paste the HTML in (#154 by @planttltd).

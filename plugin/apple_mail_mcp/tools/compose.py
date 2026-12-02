@@ -758,6 +758,43 @@ def _draft_saved_lines(success_text: str) -> str:
             end if"""
 
 
+# reply_to_email: Mail's `reply` command always opens a window, so the reply
+# can't be saved windowless like compose drafts (#154). Snapshot the open
+# window ids before `reply`, then take the one new id as the reply's window.
+# Everything after (raising it for the paste, closing it to save a draft)
+# targets that id, never `window 1`, which is whatever Mail window is in front
+# and may be the user's (#157). If the reply's window can't be told apart,
+# stop before pasting: nothing is pasted or sent.
+_REPLY_WINDOW_SNAPSHOT_SCRIPT = """
+            set priorWindowIDs to {}
+            try
+                set priorWindowIDs to id of every window
+            end try
+"""
+
+_REPLY_WINDOW_CAPTURE_SCRIPT = """
+            set replyWindowID to missing value
+            set newWindowIDs to {}
+            repeat 50 times
+                set newWindowIDs to {}
+                try
+                    repeat with windowIDRef in (id of every window)
+                        set candidateWindowID to contents of windowIDRef
+                        if priorWindowIDs does not contain candidateWindowID then
+                            set end of newWindowIDs to candidateWindowID
+                        end if
+                    end repeat
+                end try
+                if (count of newWindowIDs) is greater than 0 then exit repeat
+                delay 0.1
+            end repeat
+            if (count of newWindowIDs) is 1 then set replyWindowID to item 1 of newWindowIDs
+            if replyWindowID is missing value then
+                error "Could not identify the reply's own window (" & (count of newWindowIDs) & " new Mail windows appeared), so the body was not pasted and nothing was sent. An empty reply window may be left open in Mail (and Mail may autosave it to Drafts); review or close it there."
+            end if
+"""
+
+
 def _verify_saved_reply_body(
     account: str,
     message_id: Optional[str],
@@ -988,11 +1025,6 @@ def reply_to_email(
         success_text = "Reply opened in Mail for review. Edit and send when ready."
     else:  # draft
         header_text = "SAVING REPLY AS DRAFT"
-        post_paste_action = """
-                delay 0.5
-                tell application "Mail"
-                    close window 1 saving yes
-                end tell"""
         success_text = "Reply saved as draft!"
 
     draft_snapshot_script = ""
@@ -1016,10 +1048,21 @@ def reply_to_email(
                 set draftSnapshotOK to true
             end try
         """
+        # Close the reply's own window (captured by id), never `window 1`:
+        # that is whichever Mail window is in front, which may be the user's
+        # (#157). Closing with `saving yes` is what writes the draft; `save`
+        # is only a fallback for when that window is already gone.
         post_paste_action = """
                 set savedReplySubject to subject of replyMessage
                 delay 0.5
-                close window 1 saving yes
+                try
+                    close window id replyWindowID saving yes
+                on error
+                    try
+                        save replyMessage
+                    end try
+                    set outputText to outputText & "Note: the reply's window could not be closed by id, so the reply was saved without closing it; check Mail for an open reply window." & return
+                end try
         """
         # New candidates are grouped by RFC Message-ID: Gmail can leave
         # several autosave/sync copies of one draft, all sharing a
@@ -1105,9 +1148,12 @@ tell application "Mail"
             -- Snapshot before creation, since Mail may autosave the reply.
             {draft_snapshot_script}
 
-            -- Create reply
+            -- Create reply. Note which Mail windows were open first, so the
+            -- reply's own window can be told apart from the user's (#157).
+            {_REPLY_WINDOW_SNAPSHOT_SCRIPT}
             {reply_command}
             delay 0.5
+            {_REPLY_WINDOW_CAPTURE_SCRIPT}
 
             {sender_script}
 
@@ -1137,6 +1183,9 @@ tell application "Mail"
             -- Instead we make the paste deterministic by polling until Mail is genuinely
             -- frontmost (re-asserting focus each iteration) before issuing the keystroke.
             set visible of replyMessage to true
+            try
+                set index of window id replyWindowID to 1
+            end try
             activate
 
             tell application "System Events"
@@ -1148,6 +1197,13 @@ tell application "Mail"
                     delay 0.1
                     set focusWaited to focusWaited + 1
                 end repeat
+                -- Raise the reply's own window again, in case another Mail
+                -- window came to the front while waiting for focus (#157).
+                tell application "Mail"
+                    try
+                        set index of window id replyWindowID to 1
+                    end try
+                end tell
                 -- settle delay so the compose window's body holds keyboard focus
                 delay 0.8
                 tell process "Mail"
@@ -1194,7 +1250,11 @@ tell application "Mail"
                 {cleanup_script}
                 {html_cleanup_script}
             end try
-            set outputText to "Error: " & errMsg & return & "Please check that the account name is correct and the email exists."
+            if errMsg starts with "Could not identify the reply's own window" then
+                set outputText to "Error: " & errMsg
+            else
+                set outputText to "Error: " & errMsg & return & "Please check that the account name is correct and the email exists."
+            end if
         end try
     end tell
 
