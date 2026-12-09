@@ -1013,8 +1013,14 @@ def reply_to_email(
 
     # An empty body would put an empty reply (just Mail's quote) into the
     # thread, so refuse before any window is opened. A reply that only
-    # carries attachments is still allowed.
-    if not reply_body.strip() and not (body_html or "").strip() and not attachments:
+    # carries attachments is still allowed, and so is mode="open", where the
+    # user types the text in the window.
+    if (
+        effective_mode != "open"
+        and not reply_body.strip()
+        and not (body_html or "").strip()
+        and not attachments
+    ):
         return "Error: 'reply_body' is empty. Refusing to create a reply without text."
 
     sender_override, sender_error = _validate_from_address(account, from_address)
@@ -1387,7 +1393,7 @@ tell application "Mail"
                 ["osascript", "-"],
                 input=script.encode("utf-8"),
                 capture_output=True,
-                timeout=30,
+                timeout=45,
             )
         if result.returncode != 0:
             stderr = result.stderr.decode("utf-8", errors="replace").strip()
@@ -1419,6 +1425,11 @@ tell application "Mail"
             output_text = verification + "\n" + output_text
         return output_text
     except subprocess.TimeoutExpired:
+        if effective_mode == "send":
+            return (
+                "Error: Reply script timed out. The reply may or may not have "
+                "been sent; check the Sent mailbox before retrying."
+            )
         return "Error: Reply script timed out"
     except TimeoutError:
         return MAIL_AUTOMATION_BUSY_ERROR
@@ -2049,7 +2060,7 @@ tell application "Mail"
                     ["osascript", "-"],
                     input=script.encode("utf-8"),
                     capture_output=True,
-                    timeout=30,
+                    timeout=45,
                 )
             if result.returncode != 0:
                 stderr = result.stderr.decode("utf-8", errors="replace").strip()
@@ -2059,6 +2070,11 @@ tell application "Mail"
             output_text = run_applescript(script)
         return _compose_window_failure(output_text, "forward") or output_text
     except subprocess.TimeoutExpired:
+        if mode == "send":
+            return (
+                "Error: Forward script timed out. The forward may or may not "
+                "have been sent; check the Sent mailbox before retrying."
+            )
         return "Error: Forward script timed out"
     except TimeoutError:
         return MAIL_AUTOMATION_BUSY_ERROR

@@ -162,7 +162,36 @@ class ReplyWindowFailureTests(unittest.TestCase):
             side_effect=subprocess.TimeoutExpired("osascript", 30),
         ):
             result = _reply()
+        self.assertTrue(result.startswith("Error: Reply script timed out"))
+        # A send may have gone out before the timeout: never invite a blind retry.
+        self.assertIn("may or may not have been sent", result)
+
+    def test_timeout_outside_send_mode_makes_no_claim_about_sending(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            side_effect=subprocess.TimeoutExpired("osascript", 45),
+        ):
+            result = _reply(mode="draft")
         self.assertEqual(result, "Error: Reply script timed out")
+
+    def test_forward_send_timeout_says_it_may_have_been_sent(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            side_effect=subprocess.TimeoutExpired("osascript", 45),
+        ):
+            result = compose_tools.forward_email(
+                account="Work", subject_keyword="x", to="b@example.com", message="FYI"
+            )
+        self.assertIn("may or may not have been sent", result)
+
+    def test_open_mode_allows_an_empty_body(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed("Reply opened in Mail for review."),
+        ) as mock_run:
+            result = _reply(reply_body="", mode="open")
+        mock_run.assert_called_once()
+        self.assertIn("opened", result)
 
     def test_marker_inside_the_original_subject_does_not_fake_a_failure(self):
         # The subject is quoted in a normal result and is chosen by the
