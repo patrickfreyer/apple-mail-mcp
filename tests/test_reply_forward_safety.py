@@ -288,5 +288,92 @@ class ComposeScriptStructureTests(unittest.TestCase):
         self.assertNotIn("delay 1.5", script)
 
 
+NOT_SENT = compose_tools._NOT_SENT_MARKER
+
+
+class SendNotCompletedTests(unittest.TestCase):
+    """A compose window that is still open after `send` means nothing went out."""
+
+    def test_reply_send_with_window_left_open_is_an_error(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed(NOT_SENT),
+        ):
+            result = _reply(mode="send")
+        self.assertTrue(result.startswith("Error:"))
+        self.assertIn("most likely not sent", result)
+        self.assertNotIn("sent successfully", result)
+        self.assertNotIn(NOT_SENT, result)
+
+    def test_forward_with_note_and_window_left_open_is_an_error(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed(NOT_SENT),
+        ):
+            result = compose_tools.forward_email(
+                account="Work",
+                subject_keyword="Budget",
+                to="b@example.com",
+                message="FYI",
+            )
+        self.assertTrue(result.startswith("Error:"))
+        self.assertIn("most likely not sent", result)
+        self.assertNotIn("forwarded successfully", result)
+
+    def test_forward_without_note_and_window_left_open_is_an_error(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.run_applescript", return_value=NOT_SENT
+        ):
+            result = compose_tools.forward_email(
+                account="Work", subject_keyword="Budget", to="b@example.com"
+            )
+        self.assertTrue(result.startswith("Error:"))
+        self.assertNotIn("forwarded successfully", result)
+
+    # Script structure (not proof that Mail behaves this way; see the class
+    # docstring of ComposeScriptStructureTests).
+    def _scripts(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed("x"),
+        ) as mock_run, patch(
+            "apple_mail_mcp.tools.compose.run_applescript", return_value="x"
+        ) as mock_applescript:
+            _reply(mode="send")
+            reply = mock_run.call_args.kwargs["input"].decode("utf-8")
+            compose_tools.forward_email(
+                account="Work", subject_keyword="Budget", to="b@example.com"
+            )
+            forward = mock_applescript.call_args.args[0]
+        return reply, forward
+
+    def test_send_is_followed_by_the_window_check_in_both_scripts(self):
+        reply, forward = self._scripts()
+        for name, script, send in (
+            ("reply", reply, "send replyMessage"),
+            ("forward", forward, "send forwardMessage"),
+        ):
+            with self.subTest(tool=name):
+                self.assertLess(
+                    script.index(send),
+                    script.index(f'error "{NOT_SENT}"'),
+                )
+                self.assertIn(f'contains "{NOT_SENT}"', script)
+
+    def test_draft_and_open_modes_have_no_send_check(self):
+        for mode in ("draft", "open"):
+            with self.subTest(mode=mode):
+                with patch(
+                    "apple_mail_mcp.tools.compose.subprocess.run",
+                    return_value=_completed("x"),
+                ) as mock_run, patch(
+                    "apple_mail_mcp.tools.compose.get_email_source",
+                    return_value="Error: n/a",
+                ):
+                    _reply(mode=mode)
+                script = mock_run.call_args.kwargs["input"].decode("utf-8")
+                self.assertNotIn(f'error "{NOT_SENT}"', script)
+
+
 if __name__ == "__main__":
     unittest.main()

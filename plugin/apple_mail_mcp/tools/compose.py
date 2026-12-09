@@ -44,6 +44,10 @@ _COMPOSE_FONT_STYLE = (
 # unsaved. Callers turn these into an error rather than guessing.
 _NO_FOCUS_MARKER = "AMMCP_NO_FOCUS"
 _NO_WINDOW_MARKER = "AMMCP_NO_WINDOW"
+# Returned when `send` was issued but the compose window is still open
+# afterwards. A sent message closes its window, so an open one means the send
+# did not go through (e.g. the pasted text ended up in a recipient field).
+_NOT_SENT_MARKER = "AMMCP_NOT_SENT"
 
 
 def _window_snapshot_script(var="priorWindowIds"):
@@ -99,6 +103,25 @@ def _await_window_focus_script(id_var="composeWindowId"):
             if not hasFocus then error "{_NO_FOCUS_MARKER}" """
 
 
+def _await_send_completed_script(id_var="composeWindowId"):
+    """AppleScript (inside `tell application "Mail"`) to run right after `send`.
+    A sent message closes its compose window; if the window with `id_var` is
+    still there after ~5s the send did not happen, so raise `_NOT_SENT_MARKER`
+    instead of letting the caller report success. The error handler then
+    closes that window by id, unsaved."""
+    return f"""set stillOpen to true
+            repeat 50 times
+                try
+                    set probeId to id of (window id {id_var})
+                on error
+                    set stillOpen to false
+                end try
+                if not stillOpen then exit repeat
+                delay 0.1
+            end repeat
+            if stillOpen then error "{_NOT_SENT_MARKER}" """
+
+
 def _close_own_window_script(id_var="composeWindowId"):
     """AppleScript that discards the compose window this script opened and
     nothing else. Closing by id (never `window 1`) means a window the user
@@ -124,6 +147,12 @@ def _compose_window_failure(output_text, action):
         return (
             f"Error: Mail did not open a {action} window. Nothing was sent or "
             "saved."
+        )
+    if _NOT_SENT_MARKER in output_text:
+        return (
+            f"Error: Mail did not send the {action}: its window was still open "
+            "after sending, so it was most likely not sent. The window was "
+            "closed without saving. Check the Sent mailbox before retrying."
         )
     return None
 
@@ -926,11 +955,12 @@ def reply_to_email(
 
     if effective_mode == "send":
         header_text = "SENDING REPLY"
-        post_paste_action = """
+        post_paste_action = f"""
                 delay 0.5
                 tell application "Mail"
                     send replyMessage
-                end tell"""
+                end tell
+                {_await_send_completed_script()}"""
         success_text = "Reply sent successfully!"
     elif effective_mode == "open":
         header_text = "OPENING REPLY FOR REVIEW"
@@ -1154,6 +1184,8 @@ tell application "Mail"
                 set outputText to "{_NO_FOCUS_MARKER}"
             else if errMsg contains "{_NO_WINDOW_MARKER}" then
                 set outputText to "{_NO_WINDOW_MARKER}"
+            else if errMsg contains "{_NOT_SENT_MARKER}" then
+                set outputText to "{_NOT_SENT_MARKER}"
             else
                 set outputText to "Error: " & errMsg & return & "Please check that the account name is correct and the email exists."
             end if
@@ -1637,6 +1669,7 @@ tell application "Mail"
 
             -- Send the forward
             send forwardMessage
+            {_await_send_completed_script()}
 
             -- Clean up temp files
             {fwd_html_cleanup_script}
@@ -1670,6 +1703,7 @@ tell application "Mail"
             {_close_own_window_script()}
             if errMsg contains "{_NO_FOCUS_MARKER}" then return "{_NO_FOCUS_MARKER}"
             if errMsg contains "{_NO_WINDOW_MARKER}" then return "{_NO_WINDOW_MARKER}"
+            if errMsg contains "{_NOT_SENT_MARKER}" then return "{_NOT_SENT_MARKER}"
             return "Error: " & errMsg
         end try
 
