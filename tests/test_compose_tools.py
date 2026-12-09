@@ -798,10 +798,14 @@ class PasteFocusHardeningTests(unittest.TestCase):
         return mock_run.call_args.kwargs["input"].decode("utf-8")
 
     def test_reply_polls_for_focus_before_pasting(self):
+        # The reply poll also requires the front window to be this reply's own
+        # compose window (hasFocus), not just Mail being frontmost.
+        poll = "repeat until hasFocus or (focusWaited is greater than or equal to 40)"
         script = self._render_reply()
-        self.assertIn(self.FOCUS_POLL, script)
+        self.assertIn(poll, script)
+        self.assertIn("(id of window 1) is composeWindowId", script)
         self.assertLess(
-            script.index(self.FOCUS_POLL),
+            script.index(poll),
             script.index(self.PASTE),
             "focus poll must run before the paste keystroke",
         )
