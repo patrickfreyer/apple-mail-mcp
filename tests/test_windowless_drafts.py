@@ -3,6 +3,7 @@
 import os
 import re
 import unittest
+import unittest.mock
 from unittest.mock import patch
 
 from apple_mail_mcp.tools import compose as compose_tools
@@ -57,41 +58,102 @@ class WindowlessDraftMixin:
         self.assertNotIn(f"send {message_var}", script)
 
 
-class ComposeDraftTests(WindowlessDraftMixin, unittest.TestCase):
-    def test_draft_is_saved_without_a_window(self):
-        _, scripts = _capture(
+def _capture_paste(call):
+    """Run a tool whose body is pasted into a compose window (osascript via
+    subprocess.run); return (result, the osascript source)."""
+    sources = []
+
+    def fake_subprocess_run(args, input=None, **kwargs):
+        sources.append((input or b"").decode("utf-8"))
+        result = unittest.mock.MagicMock()
+        result.returncode = 0
+        result.stdout = b"OK"
+        result.stderr = b""
+        return result
+
+    with (
+        patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            side_effect=fake_subprocess_run,
+        ),
+        patch(
+            "apple_mail_mcp.tools.compose._account_default_alias_if_single",
+            return_value=None,
+        ),
+    ):
+        result = call()
+    return result, sources
+
+
+class PastedBodyMixin:
+    """New messages never set `content`: Mail 16 wraps scripted content in a
+    hidden <blockquote type="cite">, which reaches recipients as "> " lines."""
+
+    def assertPastedIntoOwnWindow(self, script):
+        self.assertNotIn("content:", script)
+        self.assertNotIn("visible:false", script)
+        self.assertIn("visible:true", script)
+        self.assertIn('keystroke "v" using command down', script)
+        self.assertIn("set composeWindowID to item 1 of newWindowIDs", script)
+        self.assertNotIn("close window 1", script)
+
+
+class ComposeDraftTests(PastedBodyMixin, unittest.TestCase):
+    def test_draft_is_saved_by_closing_its_own_window(self):
+        _, sources = _capture_paste(
             lambda: compose_tools.compose_email(
                 account="Work",
                 to="someone@example.com",
                 subject="Test",
-                body="Body",
+                body="Line 1\nLine 2",
                 mode="draft",
             )
         )
-        script = scripts[-1]
-        self.assertWindowless(script)
-        self.assertSavesAndLocates(script, "newMessage")
-        self.assertIn('"Draft id: " & savedDraftID', script)
+        script = sources[-1]
+        self.assertPastedIntoOwnWindow(script)
+        self.assertIn("close window id composeWindowID saving yes", script)
+        self.assertNotIn("send newMsg", script)
 
-    def test_send_mode_is_unchanged(self):
-        _, scripts = _capture(
+    def test_send_mode_sends_by_script_not_keystroke(self):
+        _, sources = _capture_paste(
             lambda: compose_tools.compose_email(
                 account="Work", to="someone@example.com", subject="Test", body="Body"
             )
         )
-        self.assertIn("send newMessage", scripts[-1])
-        self.assertNotIn("priorDraftIDs", scripts[-1])
+        script = sources[-1]
+        self.assertPastedIntoOwnWindow(script)
+        self.assertIn("send newMsg", script)
+        self.assertNotIn('keystroke "d"', script)
+
+    def test_plain_body_is_pasted_as_html_with_line_breaks(self):
+        html = compose_tools._plain_text_to_paste_html("a < b\nnext")
+        self.assertIn("a &lt; b<br>next", html)
+        self.assertIn("font-family", html)
+
+    def test_missing_accessibility_stops_before_any_window(self):
+        with patch.object(
+            compose_tools,
+            "_accessibility_error",
+            return_value=compose_tools.ACCESSIBILITY_REQUIRED_ERROR,
+        ):
+            result, sources = _capture_paste(
+                lambda: compose_tools.compose_email(
+                    account="Work", to="a@example.com", subject="S", body="B"
+                )
+            )
+        self.assertTrue(result.startswith("Error: nothing was sent."))
+        self.assertEqual(sources, [])
 
 
-class ManageDraftsByIdTests(WindowlessDraftMixin, unittest.TestCase):
+class ManageDraftsByIdTests(PastedBodyMixin, unittest.TestCase):
     def test_list_shows_draft_ids(self):
         _, scripts = _capture(
             lambda: compose_tools.manage_drafts(account="Work", action="list")
         )
         self.assertIn('"   ID: " & (id of aDraft)', scripts[-1])
 
-    def test_create_saves_and_reports_id(self):
-        _, scripts = _capture(
+    def test_create_saves_to_drafts_via_compose_window(self):
+        _, sources = _capture_paste(
             lambda: compose_tools.manage_drafts(
                 account="Work",
                 action="create",
@@ -100,9 +162,9 @@ class ManageDraftsByIdTests(WindowlessDraftMixin, unittest.TestCase):
                 body="Body",
             )
         )
-        script = scripts[-1]
-        self.assertWindowless(script)
-        self.assertSavesAndLocates(script, "newDraft")
+        script = sources[-1]
+        self.assertPastedIntoOwnWindow(script)
+        self.assertIn("close window id composeWindowID saving yes", script)
 
     def test_open_delete_and_send_look_up_by_id(self):
         for action in ("open", "delete", "send"):
@@ -250,27 +312,15 @@ class ForwardReadOnlyTests(unittest.TestCase):
 
 
 class VerifiedSaveTests(unittest.TestCase):
-    """A hidden draft is only reported as saved once it is found in Drafts."""
+    """A hidden forward draft is only reported as saved once found in Drafts."""
 
     def _scripts(self):
-        _, compose = _capture(
-            lambda: compose_tools.compose_email(
-                account="Work", to="a@example.com", subject="S", body="B", mode="draft"
-            )
-        )
-        _, create = _capture(
-            lambda: compose_tools.manage_drafts(
-                account="Work", action="create", subject="S", to="a@example.com", body="B"
-            )
-        )
         _, forward = _capture(
             lambda: compose_tools.forward_email(
                 account="Work", to="a@example.com", message_id="42", mode="draft"
             )
         )
         return {
-            "compose": (compose[-1], "✓ Email saved as draft!"),
-            "create": (create[-1], "✓ Draft created successfully!"),
             "forward": (forward[-1], "Forward saved as draft (not sent)."),
         }
 

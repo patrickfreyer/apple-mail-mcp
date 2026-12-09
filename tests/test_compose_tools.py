@@ -18,6 +18,36 @@ def _make_subprocess_result(returncode=0, stdout=b"", stderr=b""):
     return result
 
 
+def _run_paste_tool(call, applescript_returns=("",)):
+    """Run a tool whose message is built by the pasted-body osascript.
+
+    run_applescript (alias lookups) returns ``applescript_returns`` in order;
+    returns the source of each osascript run through subprocess.run.
+    """
+    returns = list(applescript_returns)
+    sources = []
+
+    def fake_run_applescript(script, timeout=120):
+        return returns.pop(0) if returns else ""
+
+    def fake_subprocess_run(args, input=None, **kwargs):
+        sources.append((input or b"").decode("utf-8"))
+        return _make_subprocess_result(stdout=b"OK")
+
+    with (
+        patch(
+            "apple_mail_mcp.tools.compose.run_applescript",
+            side_effect=fake_run_applescript,
+        ),
+        patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            side_effect=fake_subprocess_run,
+        ),
+    ):
+        call()
+    return sources
+
+
 class ComposeToolTests(unittest.TestCase):
     def test_create_rich_email_draft_writes_multipart_eml(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -73,30 +103,38 @@ class ComposeToolTests(unittest.TestCase):
             self.assertIn("Missing details: subject, to, body", result)
             self.assertIn("Opened in Mail: no", result)
 
-    def test_create_rich_email_draft_reports_save_as_draft_honestly(self):
-        # An opened `.eml` is a read-only Mail viewer, not a compose object, so
-        # save_as_draft can never actually succeed (#83) — the tool must say so
-        # plainly instead of implying the draft was saved.
+    def test_create_rich_email_draft_save_as_draft_saves_a_real_draft(self):
+        # save_as_draft pastes the HTML into a compose window and saves it to
+        # Drafts, instead of opening the `.eml` (a read-only viewer in Mail).
         with tempfile.TemporaryDirectory() as tmpdir:
             output_path = Path(tmpdir) / "saved.eml"
-
-            with (
-                patch(
-                    "apple_mail_mcp.tools.compose.run_applescript",
-                    return_value="sender@example.com",
-                ),
-                patch("apple_mail_mcp.tools.compose.subprocess.run"),
-            ):
-                result = compose_tools.create_rich_email_draft(
+            sources = _run_paste_tool(
+                lambda: compose_tools.create_rich_email_draft(
                     account="Work",
                     subject="Saved Draft",
+                    to="a@example.com",
+                    html_body="<p><b>Hi</b></p>",
                     output_path=str(output_path),
                     open_in_mail=True,
                     save_as_draft=True,
-                )
+                ),
+                applescript_returns=("sender@example.com",),
+            )
 
-            self.assertIn("Saved in Drafts: no", result)
-            self.assertIn("save_as_draft could not be honored", result)
+            self.assertEqual(len(sources), 1)
+            self.assertIn("close window id composeWindowID saving yes", sources[0])
+            self.assertNotIn("open -a", sources[0])
+
+    def test_create_rich_email_draft_save_as_draft_requires_to(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.run_applescript",
+            return_value="sender@example.com",
+        ), patch("apple_mail_mcp.tools.compose.subprocess.run") as run:
+            result = compose_tools.create_rich_email_draft(
+                account="Work", subject="S", save_as_draft=True, open_in_mail=False
+            )
+        self.assertEqual(result, "Error: 'to' is required when save_as_draft=True")
+        run.assert_not_called()
 
     def test_create_rich_email_draft_omits_save_note_when_not_requested(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -238,60 +276,39 @@ class ValidateFromAddressTests(unittest.TestCase):
 
 class ComposeEmailSenderOverrideTests(unittest.TestCase):
     def test_default_emits_single_alias_fallback_block(self):
-        captured = []
-
-        def fake_run(script, timeout=120):
-            captured.append(script)
-            return "✓ Email sent successfully!"
-
-        with patch(
-            "apple_mail_mcp.tools.compose.run_applescript",
-            side_effect=fake_run,
-        ):
-            compose_tools.compose_email(
+        sources = _run_paste_tool(
+            lambda: compose_tools.compose_email(
                 account="Work",
                 to="self@example.com",
                 subject="Test",
                 body="Body",
                 mode="draft",
             )
-
-        self.assertEqual(len(captured), 1)
-        script = captured[0]
-        self.assertIn("email addresses of targetAccount", script)
-        self.assertIn("if (count of emailAddrs) is 1 then", script)
-        self.assertIn(
-            "set sender of newMessage to item 1 of emailAddrs", script
         )
-        self.assertNotIn('set sender of newMessage to "', script)
+
+        self.assertEqual(len(sources), 1)
+        script = sources[0]
+        self.assertIn('email addresses of account "Work"', script)
+        self.assertIn("if (count of emailAddrs) is 1 then", script)
+        self.assertIn("set sender of newMsg to item 1 of emailAddrs", script)
+        self.assertNotIn('set sender of newMsg to "', script)
 
     def test_injects_sender_when_from_address_is_valid(self):
-        scripts = []
-
-        def fake_run(script, timeout=120):
-            scripts.append(script)
-            if len(scripts) == 1:
-                return "default@example.com\nsecondary@example.org"
-            return "✓ Email sent successfully!"
-
-        with patch(
-            "apple_mail_mcp.tools.compose.run_applescript",
-            side_effect=fake_run,
-        ):
-            compose_tools.compose_email(
+        sources = _run_paste_tool(
+            lambda: compose_tools.compose_email(
                 account="Work",
                 to="self@example.com",
                 subject="Test",
                 body="Body",
                 mode="draft",
                 from_address="secondary@example.org",
-            )
-
-        self.assertEqual(len(scripts), 2)
-        main_script = scripts[1]
-        self.assertIn(
-            'set sender of newMessage to "secondary@example.org"', main_script
+            ),
+            applescript_returns=("default@example.com\nsecondary@example.org",),
         )
+
+        self.assertEqual(len(sources), 1)
+        main_script = sources[0]
+        self.assertIn('set sender of newMsg to "secondary@example.org"', main_script)
         self.assertNotIn("if (count of emailAddrs) is 1 then", main_script)
 
     def test_rejects_invalid_from_address_without_sending(self):
@@ -655,59 +672,39 @@ class ForwardEmailSenderOverrideTests(unittest.TestCase):
 
 class ManageDraftsCreateSenderOverrideTests(unittest.TestCase):
     def test_default_emits_single_alias_fallback_for_new_draft(self):
-        captured = []
-
-        def fake_run(script, timeout=120):
-            captured.append(script)
-            return "✓ Draft created"
-
-        with patch(
-            "apple_mail_mcp.tools.compose.run_applescript",
-            side_effect=fake_run,
-        ):
-            compose_tools.manage_drafts(
+        sources = _run_paste_tool(
+            lambda: compose_tools.manage_drafts(
                 account="Work",
                 action="create",
                 subject="Draft",
                 to="recipient@example.com",
                 body="Body",
             )
-
-        self.assertEqual(len(captured), 1)
-        script = captured[0]
-        self.assertIn("if (count of emailAddrs) is 1 then", script)
-        self.assertIn(
-            "set sender of newDraft to item 1 of emailAddrs", script
         )
-        self.assertNotIn('set sender of newDraft to "', script)
+
+        self.assertEqual(len(sources), 1)
+        script = sources[0]
+        self.assertIn('email addresses of account "Work"', script)
+        self.assertIn("if (count of emailAddrs) is 1 then", script)
+        self.assertIn("set sender of newMsg to item 1 of emailAddrs", script)
+        self.assertNotIn('set sender of newMsg to "', script)
 
     def test_injects_sender_when_from_address_is_valid(self):
-        scripts = []
-
-        def fake_run(script, timeout=120):
-            scripts.append(script)
-            if len(scripts) == 1:
-                return "default@example.com\nsecondary@example.org"
-            return "✓ Draft created"
-
-        with patch(
-            "apple_mail_mcp.tools.compose.run_applescript",
-            side_effect=fake_run,
-        ):
-            compose_tools.manage_drafts(
+        sources = _run_paste_tool(
+            lambda: compose_tools.manage_drafts(
                 account="Work",
                 action="create",
                 subject="Draft",
                 to="recipient@example.com",
                 body="Body",
                 from_address="secondary@example.org",
-            )
-
-        self.assertEqual(len(scripts), 2)
-        main_script = scripts[1]
-        self.assertIn(
-            'set sender of newDraft to "secondary@example.org"', main_script
+            ),
+            applescript_returns=("default@example.com\nsecondary@example.org",),
         )
+
+        self.assertEqual(len(sources), 1)
+        main_script = sources[0]
+        self.assertIn('set sender of newMsg to "secondary@example.org"', main_script)
         self.assertNotIn("if (count of emailAddrs) is 1 then", main_script)
 
     def test_rejects_invalid_from_address_without_running_main_script(self):
@@ -1077,6 +1074,9 @@ class ReadOnlyModeTests(unittest.TestCase):
         with patch(
             "apple_mail_mcp.tools.compose.run_applescript",
             return_value="DRAFT SAVED",
+        ), patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_make_subprocess_result(stdout=b"DRAFT SAVED"),
         ):
             result = compose_tools.compose_email(
                 account="Work",
@@ -1130,6 +1130,9 @@ class ReadOnlyModeTests(unittest.TestCase):
         with patch(
             "apple_mail_mcp.tools.compose.run_applescript",
             return_value="SENT",
+        ), patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_make_subprocess_result(stdout=b"SENT"),
         ):
             result = compose_tools.compose_email(
                 account="Work",
