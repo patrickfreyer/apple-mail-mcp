@@ -58,6 +58,17 @@ class ReplyEmptyBodyTests(unittest.TestCase):
         self.assertTrue(result.startswith("Error:"))
         mock_run.assert_not_called()
 
+    def test_attachment_only_reply_is_still_allowed(self):
+        with tempfile.NamedTemporaryFile(
+            suffix=".txt", dir=os.path.expanduser("~")
+        ) as attachment, patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed("Reply opened in Mail for review."),
+        ) as mock_run:
+            result = _reply(reply_body="", attachments=attachment.name, mode="open")
+        mock_run.assert_called_once()
+        self.assertIn("opened", result)
+
     def test_html_body_alone_is_enough(self):
         with patch(
             "apple_mail_mcp.tools.compose.subprocess.run",
@@ -152,6 +163,31 @@ class ReplyWindowFailureTests(unittest.TestCase):
         ):
             result = _reply()
         self.assertEqual(result, "Error: Reply script timed out")
+
+    def test_marker_inside_the_original_subject_does_not_fake_a_failure(self):
+        # The subject is quoted in a normal result and is chosen by the
+        # sender. It must not be able to turn a completed send into an error.
+        for marker in (NO_FOCUS, compose_tools._NOT_SENT_MARKER):
+            with self.subTest(marker=marker):
+                stdout = (
+                    "SENDING REPLY\n\nReply sent successfully!\n"
+                    f"To: a@example.com\nSubject: Re: {marker} test"
+                )
+                with patch(
+                    "apple_mail_mcp.tools.compose.subprocess.run",
+                    return_value=_completed(stdout),
+                ):
+                    self.assertEqual(_reply(mode="send"), stdout)
+                with patch(
+                    "apple_mail_mcp.tools.compose.run_applescript",
+                    return_value=stdout,
+                ):
+                    self.assertEqual(
+                        compose_tools.forward_email(
+                            account="Work", subject_keyword="x", to="b@example.com"
+                        ),
+                        stdout,
+                    )
 
     def test_normal_result_passes_through_unchanged(self):
         stdout = "SENDING REPLY\n\nReply sent successfully!\nTo: a@example.com"
@@ -312,6 +348,11 @@ class ComposeScriptStructureTests(unittest.TestCase):
 
     def test_reply_focus_check_precedes_paste_and_send(self):
         script = self._reply_script("send")
+        self.assertIn(
+            "set hasFocus to mailInFront and ((id of window 1) is replyWindowID)",
+            script,
+        )
+        self.assertIn('set mailInFront to (frontmost of process "Mail")', script)
         focus = script.index(NO_FOCUS)
         paste = script.index('keystroke "v"')
         send = script.index("send replyMessage")
@@ -350,7 +391,9 @@ class SendNotCompletedTests(unittest.TestCase):
         ):
             result = _reply(mode="send")
         self.assertTrue(result.startswith("Error:"))
-        self.assertIn("most likely not sent", result)
+        self.assertIn("could not confirm", result)
+        self.assertIn("left open", result)
+        self.assertIn("before retrying", result)
         self.assertNotIn("sent successfully", result)
         self.assertNotIn(NOT_SENT, result)
 
@@ -366,7 +409,7 @@ class SendNotCompletedTests(unittest.TestCase):
                 message="FYI",
             )
         self.assertTrue(result.startswith("Error:"))
-        self.assertIn("most likely not sent", result)
+        self.assertIn("could not confirm", result)
         self.assertNotIn("forwarded successfully", result)
 
     def test_forward_without_note_and_window_left_open_is_an_error(self):
@@ -407,7 +450,12 @@ class SendNotCompletedTests(unittest.TestCase):
                     script.index(send),
                     script.index(f'error "{NOT_SENT}"'),
                 )
-                self.assertIn(f'contains "{NOT_SENT}"', script)
+                self.assertIn(f'errMsg is "{NOT_SENT}"', script)
+                # An unconfirmed send must not close (and discard) the window.
+                self.assertIn(
+                    f'is not missing value and errMsg is not "{NOT_SENT}" then',
+                    script,
+                )
 
     def test_draft_and_open_modes_have_no_send_check(self):
         for mode in ("draft", "open"):
