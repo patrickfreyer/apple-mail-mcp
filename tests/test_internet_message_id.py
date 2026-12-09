@@ -220,6 +220,11 @@ class ResultMappingTests(unittest.TestCase):
         self.assertIn("more than one message", result)
         self.assertNotIn("successfully", result)
 
+    def test_marker_inside_a_subject_does_not_fake_an_ambiguous_id(self):
+        text = f"Reply saved as draft!\nSubject: Re: {AMBIGUOUS}"
+        result, _ = _reply(stdout=text, internet_message_id="abc@x.org")
+        self.assertNotIn("more than one message", result)
+
     def test_unknown_id_passes_the_not_found_text_through(self):
         text = "No email found matching: Message-ID <abc@x.org> (searched mailbox: INBOX)"
         result, _ = _reply(stdout=text, internet_message_id="abc@x.org")

@@ -155,7 +155,7 @@ def _compose_window_failure(output_text, action):
             "window was left open. Check that window and the Outbox and Sent "
             "mailboxes before retrying, so the message is not sent twice."
         )
-    if _AMBIGUOUS_ID_MARKER in output_text:
+    if output_text == _AMBIGUOUS_ID_MARKER:
         return (
             f"Error: internet_message_id matches more than one message in this "
             f"mailbox, so the {action} was not created. Nothing was opened, "
