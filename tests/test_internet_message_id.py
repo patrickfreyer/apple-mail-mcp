@@ -81,7 +81,8 @@ class MissingTargetTests(unittest.TestCase):
     def test_forward_without_keyword_and_id_is_refused_without_script(self):
         result, script = _forward()
         self.assertEqual(
-            result, "Error: provide subject_keyword or internet_message_id"
+            result,
+            "Error: subject_keyword, message_id or internet_message_id is required",
         )
         self.assertIsNone(script)
 
@@ -112,7 +113,7 @@ class LookupScriptTests(unittest.TestCase):
                 _, script = _reply(internet_message_id=given)
                 self.assertIn('message id is "abc@x.org"', script)
                 self.assertIn('message id is "<abc@x.org>"', script)
-                self.assertNotIn("messageSubject contains", script)
+                self.assertNotIn("subject of aMessage contains", script)
 
     def test_script_forward_queries_both_spellings_not_the_subject(self):
         for given in ("abc@x.org", "<abc@x.org>"):
@@ -120,7 +121,7 @@ class LookupScriptTests(unittest.TestCase):
                 _, script = _forward(internet_message_id=given)
                 self.assertIn('message id is "abc@x.org"', script)
                 self.assertIn('message id is "<abc@x.org>"', script)
-                self.assertNotIn("messageSubject contains", script)
+                self.assertNotIn("subject of aMessage contains", script)
 
     def test_script_id_wins_over_subject_keyword(self):
         for call in (_reply, _forward):
@@ -148,7 +149,7 @@ class LookupScriptTests(unittest.TestCase):
         for call in (_reply, _forward):
             with self.subTest(call=call.__name__):
                 _, script = call(subject_keyword="Budget")
-                self.assertIn('messageSubject contains "Budget"', script)
+                self.assertIn('subject of aMessage contains "Budget"', script)
                 self.assertNotIn("message id is", script)
 
     def test_script_count_is_checked_before_a_window_is_opened(self):
@@ -163,6 +164,46 @@ class LookupScriptTests(unittest.TestCase):
                     script.index("count of idMatches"), script.index(create)
                 )
                 self.assertIn(AMBIGUOUS, script)
+
+
+class ForwardIdSelectorTests(unittest.TestCase):
+    """forward_email also takes Mail's numeric message_id (#154)."""
+
+    def test_numeric_id_and_message_id_together_are_refused(self):
+        result, script = _forward(message_id="42", internet_message_id="abc@x.org")
+        self.assertEqual(
+            result, "Error: pass message_id or internet_message_id, not both"
+        )
+        self.assertIsNone(script)
+
+    def test_script_numeric_id_path_is_unchanged(self):
+        _, script = _forward(message_id="42")
+        self.assertIn("«class mssg» id 42 of targetMailbox", script)
+        self.assertNotIn("message id is", script)
+
+    def test_script_draft_mode_looks_up_by_message_id_without_a_window(self):
+        _, script = _forward(mode="draft", internet_message_id="abc@x.org")
+        self.assertIn('message id is "<abc@x.org>"', script)
+        self.assertNotIn("subject of aMessage contains", script)
+        self.assertNotIn("with opening window", script)
+        self.assertLess(
+            script.index("ambiguousCount is greater than 1"),
+            script.index("make new outgoing message"),
+        )
+
+    def test_draft_mode_ambiguous_id_is_an_error(self):
+        result, _ = _forward(
+            stdout=AMBIGUOUS, mode="draft", internet_message_id="abc@x.org"
+        )
+        self.assertTrue(result.startswith("Error:"))
+        self.assertIn("more than one message", result)
+        self.assertNotIn(AMBIGUOUS, result)
+
+    def test_unknown_id_names_the_message_id_in_the_script(self):
+        for mode in ("send", "draft", "open"):
+            with self.subTest(mode=mode):
+                _, script = _forward(mode=mode, internet_message_id="abc@x.org")
+                self.assertIn("No email found matching: Message-ID <abc@x.org>", script)
 
 
 class ResultMappingTests(unittest.TestCase):

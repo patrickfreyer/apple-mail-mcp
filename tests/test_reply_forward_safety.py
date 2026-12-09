@@ -18,7 +18,6 @@ from unittest.mock import MagicMock, patch
 from apple_mail_mcp.tools import compose as compose_tools
 
 NO_FOCUS = compose_tools._NO_FOCUS_MARKER
-NO_WINDOW = compose_tools._NO_WINDOW_MARKER
 
 
 def _completed(stdout="", returncode=0, stderr=""):
@@ -84,7 +83,7 @@ class ReplyWindowFailureTests(unittest.TestCase):
             result = _reply(mode="send")
         self.assertTrue(result.startswith("Error:"))
         self.assertIn("front", result)
-        self.assertIn("Nothing was sent or saved", result)
+        self.assertIn("Nothing was sent.", result)
         self.assertNotIn("sent successfully", result)
         self.assertNotIn(NO_FOCUS, result)
 
@@ -114,15 +113,19 @@ class ReplyWindowFailureTests(unittest.TestCase):
         self.assertEqual(mock_run.call_count, 1)
         mock_applescript.assert_not_called()
 
-    def test_reply_window_that_never_opens_is_reported(self):
+    def test_reply_window_that_cannot_be_identified_is_reported(self):
+        stdout = (
+            "Error: Could not identify the reply's own window (0 new Mail "
+            "windows appeared), so the body was not pasted and nothing was sent."
+        )
         with patch(
             "apple_mail_mcp.tools.compose.subprocess.run",
-            return_value=_completed(NO_WINDOW),
+            return_value=_completed(stdout),
         ):
             result = _reply(mode="send")
         self.assertTrue(result.startswith("Error:"))
-        self.assertIn("did not open a reply window", result)
-        self.assertNotIn(NO_WINDOW, result)
+        self.assertIn("Could not identify the reply's own window", result)
+        self.assertNotIn("sent successfully", result)
 
     def test_temp_files_are_removed_on_refusal(self):
         before = _temp_leftovers("mail_reply_")
@@ -191,17 +194,59 @@ class ForwardWindowFailureTests(unittest.TestCase):
         ):
             result = self._forward(message="FYI")
         self.assertTrue(result.startswith("Error:"))
-        self.assertIn("Nothing was sent or saved", result)
+        self.assertIn("Nothing was sent.", result)
         self.assertNotIn("forwarded successfully", result)
         self.assertNotIn(NO_FOCUS, result)
 
-    def test_forward_window_that_never_opens_is_reported(self):
+    def test_forward_window_that_cannot_be_identified_is_reported(self):
+        stdout = (
+            "Error: Could not identify the forward's own window (2 new Mail "
+            "windows appeared), so the body was not pasted and nothing was sent."
+        )
         with patch(
-            "apple_mail_mcp.tools.compose.run_applescript", return_value=NO_WINDOW
+            "apple_mail_mcp.tools.compose.run_applescript", return_value=stdout
         ):
             result = self._forward()
         self.assertTrue(result.startswith("Error:"))
-        self.assertIn("did not open a forward window", result)
+        self.assertIn("Could not identify the forward's own window", result)
+        self.assertNotIn("forwarded successfully", result)
+
+    def test_forward_captures_exactly_one_new_window_before_anything_else(self):
+        for message in (None, "FYI"):
+            with self.subTest(message=message):
+                with patch(
+                    "apple_mail_mcp.tools.compose.subprocess.run",
+                    return_value=_completed("x"),
+                ) as mock_run, patch(
+                    "apple_mail_mcp.tools.compose.run_applescript", return_value="x"
+                ) as mock_applescript:
+                    self._forward(message=message)
+                script = (
+                    mock_run.call_args.kwargs["input"].decode("utf-8")
+                    if message
+                    else mock_applescript.call_args.args[0]
+                )
+                snapshot = script.index("set priorWindowIDs to id of every window")
+                forward = script.index("forward foundMessage with opening window")
+                capture = script.index(
+                    "if (count of newWindowIDs) is 1 then set forwardWindowID to item 1 of newWindowIDs"
+                )
+                recipients = script.index("make new to recipient")
+                self.assertLess(snapshot, forward)
+                self.assertLess(forward, capture)
+                self.assertLess(capture, recipients)
+                self.assertNotRegex(
+                    script.replace("(id of window 1)", ""), r"\bwindow 1\b"
+                )
+
+    def test_open_mode_has_no_send_and_no_send_check(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.run_applescript", return_value="x"
+        ) as mock_applescript:
+            self._forward(mode="open")
+        script = mock_applescript.call_args.args[0]
+        self.assertNotIn("send forwardMessage", script)
+        self.assertNotIn(f'error "{compose_tools._NOT_SENT_MARKER}"', script)
 
     def test_temp_file_is_removed_on_refusal(self):
         before = _temp_leftovers("mail_fwd_html_")
@@ -255,11 +300,15 @@ class ComposeScriptStructureTests(unittest.TestCase):
     def test_reply_never_closes_window_1(self):
         for mode in ("send", "draft", "open"):
             with self.subTest(mode=mode):
-                self.assertNotIn("window 1 saving", self._reply_script(mode))
+                script = self._reply_script(mode)
+                self.assertNotIn("window 1 saving", script)
+                self.assertNotRegex(
+                    script.replace("(id of window 1)", ""), r"\bwindow 1\b"
+                )
 
     def test_draft_reply_closes_its_own_window_by_id(self):
         script = self._reply_script("draft")
-        self.assertIn("close (window id composeWindowId) saving yes", script)
+        self.assertIn("close window id replyWindowID saving yes", script)
 
     def test_reply_focus_check_precedes_paste_and_send(self):
         script = self._reply_script("send")

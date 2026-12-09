@@ -21,7 +21,9 @@ def _make_subprocess_result(returncode=0, stdout=b"", stderr=b""):
 class ComposeToolTests(unittest.TestCase):
     def test_create_rich_email_draft_writes_multipart_eml(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            output_path = Path(tmpdir) / "weekly-update.eml"
+            # resolve(): on macOS the temp dir is under /var -> /private/var,
+            # and the path guard opens the resolved path.
+            output_path = Path(tmpdir).resolve() / "weekly-update.eml"
 
             with (
                 patch(
@@ -544,7 +546,7 @@ class ReplyToEmailMailboxTests(unittest.TestCase):
     def test_default_still_resolves_localized_inbox(self):
         script = self._render()
         self.assertIn('"Posteingang"', script)
-        self.assertIn("set inboxMessages to every message of inboxMailbox", script)
+        self.assertIn("repeat with aMessage in (every message of inboxMailbox)", script)
 
     def test_nested_mailbox_is_resolved_from_the_account(self):
         script = self._render(mailbox="ASF/Projects/Magpie/Private")
@@ -557,7 +559,7 @@ class ReplyToEmailMailboxTests(unittest.TestCase):
         self.assertNotIn('"Posteingang"', script)
         self.assertLess(
             script.index('mailbox "Private" of mailbox "Magpie"'),
-            script.index("set inboxMessages to every message of inboxMailbox"),
+            script.index("repeat with aMessage in (every message of inboxMailbox)"),
         )
 
     def test_mailbox_name_is_escaped(self):
@@ -803,7 +805,7 @@ class PasteFocusHardeningTests(unittest.TestCase):
         poll = "repeat until hasFocus or (focusWaited is greater than or equal to 40)"
         script = self._render_reply()
         self.assertIn(poll, script)
-        self.assertIn("(id of window 1) is composeWindowId", script)
+        self.assertIn("(id of window 1) is replyWindowID", script)
         self.assertLess(
             script.index(poll),
             script.index(self.PASTE),
@@ -1498,6 +1500,111 @@ class ReplyDraftVerificationTests(unittest.TestCase):
                 send=False,
             )
 
+        mock_get_source.assert_not_called()
+
+
+class ReplyWindowTargetingTests(unittest.TestCase):
+    """#157: reply_to_email must act on the reply's own window, by id.
+
+    `window 1` is whichever Mail window is in front. When it isn't the reply
+    (Mail not frontmost, or the user's viewer raised), `close window 1 saving
+    yes` closed the user's window and left the reply unsaved.
+    """
+
+    PASTE = 'keystroke "v" using command down'
+    REPLY = "set replyMessage to reply foundMessage"
+    SNAPSHOT = "set priorWindowIDs to id of every window"
+    CAPTURE = "if (count of newWindowIDs) is 1 then set replyWindowID to item 1 of newWindowIDs"
+    UNIDENTIFIED = "if replyWindowID is missing value then"
+
+    def _render(self, **overrides):
+        kwargs = dict(account="Work", subject_keyword="test", reply_body="Hi")
+        kwargs.update(overrides)
+        with (
+            patch(
+                "apple_mail_mcp.tools.compose.subprocess.run",
+                return_value=_make_subprocess_result(),
+            ) as mock_run,
+            patch("apple_mail_mcp.tools.compose.run_applescript", return_value=""),
+        ):
+            compose_tools.reply_to_email(**kwargs)
+        return mock_run.call_args.kwargs["input"].decode("utf-8")
+
+    def test_no_mode_touches_window_1(self):
+        for mode in ("send", "draft", "open"):
+            with self.subTest(mode=mode):
+                script = self._render(mode=mode)
+                # The focus wait reads `id of window 1` to compare it with
+                # the reply's window id; nothing else may name window 1.
+                rest = script.replace("(id of window 1)", "")
+                self.assertNotRegex(rest, r"\bwindow 1\b")
+
+    def test_window_ids_snapshotted_before_reply_and_captured_before_paste(self):
+        for mode in ("send", "draft", "open"):
+            with self.subTest(mode=mode):
+                script = self._render(mode=mode)
+                self.assertLess(script.index(self.SNAPSHOT), script.index(self.REPLY))
+                self.assertLess(script.index(self.REPLY), script.index(self.CAPTURE))
+                self.assertLess(script.index(self.CAPTURE), script.index(self.PASTE))
+
+    def test_unidentified_window_stops_before_paste_and_send(self):
+        for mode in ("send", "draft", "open"):
+            with self.subTest(mode=mode):
+                script = self._render(mode=mode)
+                stop = script.index(self.UNIDENTIFIED)
+                # It raises, so the main `on error` handler reports it.
+                self.assertIn("error \"Could not identify the reply's own window", script[stop:])
+                self.assertLess(stop, script.index(self.PASTE))
+                if mode == "send":
+                    self.assertLess(stop, script.index("send replyMessage"))
+
+    def test_reply_window_raised_by_id_before_paste(self):
+        for mode in ("send", "draft", "open"):
+            with self.subTest(mode=mode):
+                script = self._render(mode=mode)
+                raise_at = script.rfind("set index of window id replyWindowID to 1", 0, script.index(self.PASTE))
+                self.assertNotEqual(raise_at, -1)
+                self.assertLess(script.index(self.CAPTURE), raise_at)
+
+    def test_draft_closes_the_reply_window_by_id_after_paste(self):
+        script = self._render(mode="draft")
+        close = script.index("close window id replyWindowID saving yes")
+        self.assertLess(script.index(self.PASTE), close)
+        # The `save` fallback runs only when that close fails.
+        on_error = script.index("on error", close)
+        self.assertLess(on_error, script.index("save replyMessage"))
+
+    def test_unidentified_window_error_skips_the_account_name_hint(self):
+        script = self._render(mode="send")
+        handler = script[script.index("on error errMsg"):]
+        self.assertLess(
+            handler.index('if errMsg starts with "Could not identify the reply\'s own window" then'),
+            handler.index("Please check that the account name is correct"),
+        )
+
+    def test_send_and_open_do_not_close_any_window(self):
+        for mode in ("send", "open"):
+            with self.subTest(mode=mode):
+                self.assertNotIn("close window", self._render(mode=mode))
+
+    def test_unidentified_window_error_is_not_reported_as_saved_or_verified(self):
+        stdout = (
+            b"Error: Could not identify the reply's own window (2 new Mail windows "
+            b"appeared), so nothing was pasted, saved or sent."
+        )
+        with (
+            patch(
+                "apple_mail_mcp.tools.compose.subprocess.run",
+                return_value=_make_subprocess_result(stdout=stdout),
+            ),
+            patch("apple_mail_mcp.tools.compose.run_applescript", return_value=""),
+            patch("apple_mail_mcp.tools.compose.get_email_source") as mock_get_source,
+        ):
+            result = compose_tools.reply_to_email(
+                account="Work", subject_keyword="test", reply_body="Hi", mode="draft"
+            )
+        self.assertTrue(result.startswith("Error:"), result)
+        self.assertNotIn("saved as draft", result)
         mock_get_source.assert_not_called()
 
 
