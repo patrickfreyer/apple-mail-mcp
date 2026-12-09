@@ -1903,8 +1903,9 @@ def forward_email(
         return "Error: pass message_id or internet_message_id, not both"
     if not message_id and not spellings and not subject_keyword.strip():
         return "Error: subject_keyword, message_id or internet_message_id is required"
-    if not to.strip():
-        return "Error: 'to' is required to forward an email."
+    # A draft or an opened forward can be addressed later in Mail, as before.
+    if mode == "send" and not to.strip():
+        return "Error: 'to' is required to send a forward."
 
     message = _strip_cdata_wrappers(message)
 

@@ -92,6 +92,11 @@ class MissingTargetTests(unittest.TestCase):
         self.assertIn("'to'", result)
         self.assertIsNone(script)
 
+    def test_forward_draft_without_recipient_is_still_allowed(self):
+        result, script = _forward(to="", mode="draft", internet_message_id="abc@x.org")
+        self.assertIsNotNone(script)
+        self.assertEqual(result, "ok")
+
     def test_malformed_id_is_refused_without_script_even_with_keyword(self):
         for call in (_reply, _forward):
             with self.subTest(call=call.__name__):
