@@ -216,7 +216,7 @@ class ForwardDraftTests(WindowlessDraftMixin, unittest.TestCase):
             ({"message_id": "4x"}, "Error: message_id must contain digits only"),
             (
                 {"message_id": None},
-                "Error: subject_keyword or message_id is required",
+                "Error: subject_keyword, message_id or internet_message_id is required",
             ),
         ):
             with self.subTest(overrides=overrides):

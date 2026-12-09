@@ -546,7 +546,7 @@ class ReplyToEmailMailboxTests(unittest.TestCase):
     def test_default_still_resolves_localized_inbox(self):
         script = self._render()
         self.assertIn('"Posteingang"', script)
-        self.assertIn("set inboxMessages to every message of inboxMailbox", script)
+        self.assertIn("repeat with aMessage in (every message of inboxMailbox)", script)
 
     def test_nested_mailbox_is_resolved_from_the_account(self):
         script = self._render(mailbox="ASF/Projects/Magpie/Private")
@@ -559,7 +559,7 @@ class ReplyToEmailMailboxTests(unittest.TestCase):
         self.assertNotIn('"Posteingang"', script)
         self.assertLess(
             script.index('mailbox "Private" of mailbox "Magpie"'),
-            script.index("set inboxMessages to every message of inboxMailbox"),
+            script.index("repeat with aMessage in (every message of inboxMailbox)"),
         )
 
     def test_mailbox_name_is_escaped(self):
@@ -800,10 +800,14 @@ class PasteFocusHardeningTests(unittest.TestCase):
         return mock_run.call_args.kwargs["input"].decode("utf-8")
 
     def test_reply_polls_for_focus_before_pasting(self):
+        # The reply poll also requires the front window to be this reply's own
+        # compose window (hasFocus), not just Mail being frontmost.
+        poll = "repeat until hasFocus or (focusWaited is greater than or equal to 40)"
         script = self._render_reply()
-        self.assertIn(self.FOCUS_POLL, script)
+        self.assertIn(poll, script)
+        self.assertIn("(id of window 1) is replyWindowID", script)
         self.assertLess(
-            script.index(self.FOCUS_POLL),
+            script.index(poll),
             script.index(self.PASTE),
             "focus poll must run before the paste keystroke",
         )
@@ -1530,7 +1534,10 @@ class ReplyWindowTargetingTests(unittest.TestCase):
         for mode in ("send", "draft", "open"):
             with self.subTest(mode=mode):
                 script = self._render(mode=mode)
-                self.assertNotRegex(script, r"\bwindow 1\b")
+                # The focus wait reads `id of window 1` to compare it with
+                # the reply's window id; nothing else may name window 1.
+                rest = script.replace("(id of window 1)", "")
+                self.assertNotRegex(rest, r"\bwindow 1\b")
 
     def test_window_ids_snapshotted_before_reply_and_captured_before_paste(self):
         for mode in ("send", "draft", "open"):

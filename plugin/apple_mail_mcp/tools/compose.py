@@ -40,6 +40,129 @@ _COMPOSE_FONT_STYLE = (
     "sans-serif; font-size: 13px;"
 )
 
+# Returned by the reply/forward scripts instead of a confirmation when the
+# compose window never got keyboard focus or never appeared. At that point
+# nothing was pasted or sent, and the window the script opened is closed
+# unsaved. Callers turn these into an error rather than guessing.
+_NO_FOCUS_MARKER = "AMMCP_NO_FOCUS"
+# Returned when `send` was issued but the compose window is still open
+# afterwards. A sent message closes its window, so an open one means the send
+# is not confirmed (e.g. the pasted text ended up in a recipient field, or
+# Mail is showing a prompt). The window is left open for the user.
+_NOT_SENT_MARKER = "AMMCP_NOT_SENT"
+# Returned when an internet_message_id matches more than one message in the
+# mailbox. Nothing was opened, sent or saved.
+_AMBIGUOUS_ID_MARKER = "AMMCP_AMBIGUOUS_ID"
+
+
+def _message_id_spellings(internet_message_id):
+    """Return the RFC Message-ID with and without angle brackets, or None.
+
+    Mail reports `message id` with brackets, callers often hold it without.
+    Whitespace or brackets inside the id mean it is not a Message-ID.
+    """
+    core = (internet_message_id or "").strip()
+    if core.startswith("<") and core.endswith(">"):
+        core = core[1:-1]
+    if not core or any(ch in core for ch in "<>\r\n\t "):
+        return None
+    return core, f"<{core}>"
+
+
+def _await_window_focus_script(id_var):
+    """AppleScript (inside `tell application "Mail"`) that waits until Mail is
+    frontmost AND its front window is the one stored in `id_var`, raising
+    `_NO_FOCUS_MARKER` otherwise. The paste is a blind Cmd+V, so it must only
+    fire when the keystroke is guaranteed to land in this window. `window 1`
+    is only read here (its id is compared); nothing ever acts on it (#157)."""
+    return f"""set hasFocus to false
+            set focusWaited to 0
+            repeat until hasFocus or (focusWaited is greater than or equal to 40)
+                tell application "System Events"
+                    try
+                        set frontmost of process "Mail" to true
+                    end try
+                    set mailInFront to (frontmost of process "Mail")
+                end tell
+                try
+                    if (id of window 1) is not {id_var} then set index of window id {id_var} to 1
+                    set hasFocus to mailInFront and ((id of window 1) is {id_var})
+                end try
+                if not hasFocus then
+                    delay 0.1
+                    set focusWaited to focusWaited + 1
+                end if
+            end repeat
+            if not hasFocus then error "{_NO_FOCUS_MARKER}" """
+
+
+def _await_send_completed_script(id_var):
+    """AppleScript (inside `tell application "Mail"`) to run right after `send`.
+    A sent message closes its compose window; if the window with `id_var` is
+    still there after ~5s the send is not confirmed, so raise
+    `_NOT_SENT_MARKER` instead of letting the caller report success. The
+    error handler leaves that window open."""
+    return f"""set stillOpen to true
+            repeat 50 times
+                try
+                    set probeId to id of (window id {id_var})
+                on error
+                    set stillOpen to false
+                end try
+                if not stillOpen then exit repeat
+                delay 0.1
+            end repeat
+            if stillOpen then error "{_NOT_SENT_MARKER}" """
+
+
+def _close_own_window_script(id_var):
+    """AppleScript (inside an `on error errMsg` handler) that discards the
+    compose window this script opened and nothing else. Closing by id (never
+    `window 1`) means a window the user already had open can't be hit.
+
+    The window is left alone when the send could not be confirmed: Mail may
+    still be sending or be showing a prompt, and closing it unsaved would
+    either discard the text or race a send that is about to go out."""
+    return f"""if {id_var} is not missing value and errMsg is not "{_NOT_SENT_MARKER}" then
+                try
+                    close (window id {id_var}) saving no
+                end try
+            end if"""
+
+
+def _compose_window_failure(output_text, action):
+    """Map a no-focus / not-sent marker from a reply or forward script to an
+    error message, or return None when the output is a normal result.
+
+    The marker must be the whole output. A normal result quotes the original
+    subject, which the sender controls, so a substring match would let a
+    subject containing a marker turn a completed send into an "error" and
+    invite a second send."""
+    output_text = (output_text or "").strip()
+    if output_text == _NO_FOCUS_MARKER:
+        return (
+            f"Error: Mail could not be brought to the front, so the {action} "
+            "text could not be inserted. Nothing was sent. The unfinished "
+            f"{action} window was closed without saving; if Mail had already "
+            "autosaved it, an empty draft may remain in Drafts. Unlock the "
+            "screen and retry."
+        )
+    if output_text == _NOT_SENT_MARKER:
+        return (
+            f"Error: could not confirm that Mail sent the {action}: its window "
+            "was still open 5 seconds after sending. Mail may still be sending "
+            "it or may be showing a prompt, so it may or may not go out. The "
+            "window was left open. Check that window and the Outbox and Sent "
+            "mailboxes before retrying, so the message is not sent twice."
+        )
+    if output_text == _AMBIGUOUS_ID_MARKER:
+        return (
+            f"Error: internet_message_id matches more than one message in this "
+            f"mailbox, so the {action} was not created. Nothing was opened, "
+            "sent or saved."
+        )
+    return None
+
 
 def _split_addresses(value):
     """Return trimmed recipient addresses preserving order."""
@@ -636,15 +759,22 @@ def _find_message_script(
     subject_keyword: str,
     mailbox_var: str,
     found_var: str = "foundMessage",
+    internet_message_id: Optional[Tuple[str, str]] = None,
 ) -> str:
     """AppleScript that sets ``found_var`` (or leaves it missing value).
 
-    With a message_id the message is looked up directly, so a recurring
-    subject can't pick the wrong message. Otherwise the first message whose
-    subject contains the keyword wins.
+    With a numeric Mail ``message_id`` the message is looked up directly, so
+    a recurring subject can't pick the wrong message. With an
+    ``internet_message_id`` (the two spellings from ``_message_id_spellings``)
+    Mail is asked for the messages in ``mailbox_var`` carrying that RFC
+    Message-ID: one match is used, none leaves ``found_var`` unset, and
+    several set ``ambiguousCount`` so the caller refuses instead of picking
+    one. Otherwise the first message whose subject contains the keyword wins.
+    ``ambiguousCount`` is always defined.
     """
     if message_id:
         return f"""
+        set ambiguousCount to 0
         set {found_var} to missing value
         try
             set {found_var} to «class mssg» id {message_id} of {mailbox_var}
@@ -653,7 +783,22 @@ def _find_message_script(
         on error
             set {found_var} to missing value
         end try"""
+    if internet_message_id:
+        conditions = " or ".join(
+            f'message id is "{escape_applescript(spelling)}"'
+            for spelling in internet_message_id
+        )
+        return f"""
+        set ambiguousCount to 0
+        set {found_var} to missing value
+        set idMatches to (every message of {mailbox_var} whose {conditions})
+        if (count of idMatches) is 1 then
+            set {found_var} to item 1 of idMatches
+        else if (count of idMatches) is greater than 1 then
+            set ambiguousCount to count of idMatches
+        end if"""
     return f"""
+        set ambiguousCount to 0
         set {found_var} to missing value
         repeat with aMessage in (every message of {mailbox_var})
             try
@@ -758,25 +903,32 @@ def _draft_saved_lines(success_text: str) -> str:
             end if"""
 
 
-# reply_to_email: Mail's `reply` command always opens a window, so the reply
-# can't be saved windowless like compose drafts (#154). Snapshot the open
-# window ids before `reply`, then take the one new id as the reply's window.
-# Everything after (raising it for the paste, closing it to save a draft)
-# targets that id, never `window 1`, which is whatever Mail window is in front
-# and may be the user's (#157). If the reply's window can't be told apart,
-# stop before pasting: nothing is pasted or sent.
-_REPLY_WINDOW_SNAPSHOT_SCRIPT = """
+# reply_to_email / forward_email: Mail's `reply` and `forward` commands always
+# open a window, so these can't be saved windowless like compose drafts (#154).
+# Snapshot the open window ids before the command, then take the one new id as
+# the compose window. Everything after (raising it for the paste, closing it
+# to save a draft, checking it is gone after a send) targets that id, never
+# `window 1`, which is whatever Mail window is in front and may be the user's
+# (#157). If the window can't be told apart, stop before pasting: nothing is
+# pasted or sent.
+_WINDOW_SNAPSHOT_SCRIPT = """
             set priorWindowIDs to {}
             try
                 set priorWindowIDs to id of every window
             end try
 """
+_REPLY_WINDOW_SNAPSHOT_SCRIPT = _WINDOW_SNAPSHOT_SCRIPT
 
-_REPLY_WINDOW_CAPTURE_SCRIPT = """
-            set replyWindowID to missing value
-            set newWindowIDs to {}
+
+def _own_window_capture_script(id_var: str, what: str) -> str:
+    """AppleScript (inside `tell application "Mail"`) that stores in `id_var`
+    the id of the one window that appeared since `_WINDOW_SNAPSHOT_SCRIPT`,
+    and raises when there is none or more than one."""
+    return f"""
+            set {id_var} to missing value
+            set newWindowIDs to {{}}
             repeat 50 times
-                set newWindowIDs to {}
+                set newWindowIDs to {{}}
                 try
                     repeat with windowIDRef in (id of every window)
                         set candidateWindowID to contents of windowIDRef
@@ -788,11 +940,14 @@ _REPLY_WINDOW_CAPTURE_SCRIPT = """
                 if (count of newWindowIDs) is greater than 0 then exit repeat
                 delay 0.1
             end repeat
-            if (count of newWindowIDs) is 1 then set replyWindowID to item 1 of newWindowIDs
-            if replyWindowID is missing value then
-                error "Could not identify the reply's own window (" & (count of newWindowIDs) & " new Mail windows appeared), so the body was not pasted and nothing was sent. An empty reply window may be left open in Mail (and Mail may autosave it to Drafts); review or close it there."
+            if (count of newWindowIDs) is 1 then set {id_var} to item 1 of newWindowIDs
+            if {id_var} is missing value then
+                error "Could not identify the {what}'s own window (" & (count of newWindowIDs) & " new Mail windows appeared), so the body was not pasted and nothing was sent. An empty {what} window may be left open in Mail (and Mail may autosave it to Drafts); review or close it there."
             end if
 """
+
+
+_REPLY_WINDOW_CAPTURE_SCRIPT = _own_window_capture_script("replyWindowID", "reply")
 
 
 def _verify_saved_reply_body(
@@ -850,8 +1005,8 @@ def _verify_saved_reply_body(
 @inject_preferences
 def reply_to_email(
     account: str,
-    subject_keyword: str,
-    reply_body: str,
+    subject_keyword: str = "",
+    reply_body: str = "",
     reply_to_all: bool = False,
     cc: Optional[str] = None,
     bcc: Optional[str] = None,
@@ -861,13 +1016,14 @@ def reply_to_email(
     body_html: Optional[str] = None,
     from_address: Optional[str] = None,
     mailbox: str = "INBOX",
+    internet_message_id: Optional[str] = None,
 ) -> str:
     """
-    Reply to an email matching a subject keyword.
+    Reply to an email matching a subject keyword or an RFC Message-ID.
 
     Args:
         account: Account name (e.g., "Gmail", "Work")
-        subject_keyword: Keyword to search for in email subjects
+        subject_keyword: Keyword to search for in email subjects. Ignored when internet_message_id is given; required otherwise.
         reply_body: The body text of the reply
         reply_to_all: If True, reply to all recipients; if False, reply only to sender (default: False)
         cc: Optional CC recipients, comma-separated for multiple
@@ -878,10 +1034,17 @@ def reply_to_email(
         body_html: Optional HTML body for rich formatting (bold, headings, links, colors). When provided, the reply is pasted as HTML. The plain 'reply_body' field is still required as fallback text.
         from_address: Optional sender address to use for this reply. Must be one of the account's configured email addresses. When omitted, Mail uses the account's default "Send new messages from" setting.
         mailbox: Mailbox to look for the message in (default: "INBOX", which also matches localized inbox names). Use "/" for nested folders, e.g. "Projects/2026/Private".
+        internet_message_id: Optional RFC Message-ID of the exact message to reply to (with or without angle brackets). Takes precedence over subject_keyword. Searched only in `mailbox`; no match or more than one match is an error and no window is opened.
 
     Returns:
         Confirmation message with details of the reply sent, saved draft, or opened draft
     """
+
+    spellings = _message_id_spellings(internet_message_id)
+    if internet_message_id is not None and internet_message_id.strip() and not spellings:
+        return "Error: internet_message_id is not a valid Message-ID."
+    if not spellings and not subject_keyword.strip():
+        return "Error: provide subject_keyword or internet_message_id"
 
     # Resolve the delivery mode and apply the read-only guard before anything
     # else: the temp files written below would otherwise leak on refusal.
@@ -901,6 +1064,18 @@ def reply_to_email(
     reply_body = _strip_cdata_wrappers(reply_body) or ""
     body_html = _strip_cdata_wrappers(body_html)
 
+    # An empty body would put an empty reply (just Mail's quote) into the
+    # thread, so refuse before any window is opened. A reply that only
+    # carries attachments is still allowed, and so is mode="open", where the
+    # user types the text in the window.
+    if (
+        effective_mode != "open"
+        and not reply_body.strip()
+        and not (body_html or "").strip()
+        and not attachments
+    ):
+        return "Error: 'reply_body' is empty. Refusing to create a reply without text."
+
     sender_override, sender_error = _validate_from_address(account, from_address)
     if sender_error:
         return sender_error
@@ -908,6 +1083,14 @@ def reply_to_email(
     # Escape all user inputs for AppleScript
     safe_account = escape_applescript(account)
     safe_subject_keyword = escape_applescript(subject_keyword)
+    safe_match_label = (
+        f"Message-ID {escape_applescript(spellings[1])}"
+        if spellings
+        else safe_subject_keyword
+    )
+    find_script = _find_message_script(
+        None, subject_keyword, "inboxMailbox", internet_message_id=spellings
+    )
 
     # Write reply body to a temp file to avoid AppleScript string escaping
     # issues with special characters (em dashes, curly quotes, colons, etc.)
@@ -1008,11 +1191,12 @@ def reply_to_email(
 
     if effective_mode == "send":
         header_text = "SENDING REPLY"
-        post_paste_action = """
+        post_paste_action = f"""
                 delay 0.5
                 tell application "Mail"
                     send replyMessage
-                end tell"""
+                end tell
+                {_await_send_completed_script("replyWindowID")}"""
         success_text = "Reply sent successfully!"
     elif effective_mode == "open":
         header_text = "OPENING REPLY FOR REVIEW"
@@ -1119,26 +1303,14 @@ use scripting additions
 tell application "Mail"
     set outputText to "{header_text}" & return & return
 
+    set replyWindowID to missing value
     try
         -- Read reply body from temp file (for output text only)
         {read_body_script}
 
         set targetAccount to account "{safe_account}"
         {build_mailbox_ref(mailbox, account_var="targetAccount", var_name="inboxMailbox")}
-        set inboxMessages to every message of inboxMailbox
-        set foundMessage to missing value
-
-        -- Find the first matching message
-        repeat with aMessage in inboxMessages
-            try
-                set messageSubject to subject of aMessage
-
-                if messageSubject contains "{safe_subject_keyword}" then
-                    set foundMessage to aMessage
-                    exit repeat
-                end if
-            end try
-        end repeat
+        {find_script}
 
         if foundMessage is not missing value then
             set messageSubject to subject of foundMessage
@@ -1180,32 +1352,18 @@ tell application "Mail"
             -- scriptable `content` property, so reading it always returns the pre-paste
             -- value (verified empirically — it reports 0 chars even after a successful
             -- paste). A content-read-back guard would therefore false-fail every send.
-            -- Instead we make the paste deterministic by polling until Mail is genuinely
-            -- frontmost (re-asserting focus each iteration) before issuing the keystroke.
+            -- Instead we make the paste deterministic: poll until Mail is frontmost
+            -- AND its front window is THIS reply (re-asserting focus each iteration).
+            -- If that never happens, raise instead of pasting: the handler below
+            -- closes the reply unsaved and nothing is sent.
             set visible of replyMessage to true
-            try
-                set index of window id replyWindowID to 1
-            end try
             activate
 
+            {_await_window_focus_script("replyWindowID")}
+
+            -- settle delay so the compose window's body holds keyboard focus
+            delay 0.8
             tell application "System Events"
-                set focusWaited to 0
-                repeat until (frontmost of process "Mail") or (focusWaited is greater than or equal to 40)
-                    try
-                        set frontmost of process "Mail" to true
-                    end try
-                    delay 0.1
-                    set focusWaited to focusWaited + 1
-                end repeat
-                -- Raise the reply's own window again, in case another Mail
-                -- window came to the front while waiting for focus (#157).
-                tell application "Mail"
-                    try
-                        set index of window id replyWindowID to 1
-                    end try
-                end tell
-                -- settle delay so the compose window's body holds keyboard focus
-                delay 0.8
                 tell process "Mail"
                     keystroke "v" using command down
                 end tell
@@ -1237,7 +1395,11 @@ tell application "Mail"
 
     script += f"""
             else
-                set outputText to outputText & "No email found matching: {safe_subject_keyword} (searched mailbox: {escape_applescript(mailbox)})" & return
+                if ambiguousCount is greater than 1 then
+                    set outputText to "{_AMBIGUOUS_ID_MARKER}"
+                else
+                    set outputText to outputText & "No email found matching: {safe_match_label} (searched mailbox: {escape_applescript(mailbox)})" & return
+                end if
             end if
 
             -- Clean up temp files
@@ -1250,10 +1412,17 @@ tell application "Mail"
                 {cleanup_script}
                 {html_cleanup_script}
             end try
-            if errMsg starts with "Could not identify the reply's own window" then
+            -- Discard a half-built reply, but only the window this script opened.
+            {_close_own_window_script("replyWindowID")}
+            if errMsg is "{_NO_FOCUS_MARKER}" then
+                set outputText to "{_NO_FOCUS_MARKER}"
+            else if errMsg is "{_NOT_SENT_MARKER}" then
+                set outputText to "{_NOT_SENT_MARKER}"
+            else if errMsg starts with "Could not identify the reply's own window" then
                 set outputText to "Error: " & errMsg
             else
                 set outputText to "Error: " & errMsg & return & "Please check that the account name is correct and the email exists."
+                if replyWindowID is not missing value then set outputText to outputText & return & "Any reply window this call still had open was closed without saving."
             end if
         end try
     end tell
@@ -1276,12 +1445,15 @@ tell application "Mail"
                 ["osascript", "-"],
                 input=script.encode("utf-8"),
                 capture_output=True,
-                timeout=30,
+                timeout=45,
             )
         if result.returncode != 0:
             stderr = result.stderr.decode("utf-8", errors="replace").strip()
             return f"Error in reply: {stderr}"
         output_text = result.stdout.decode("utf-8", errors="replace").strip()
+        window_failure = _compose_window_failure(output_text, "reply")
+        if window_failure:
+            return window_failure
         # Checking for the absence of "Error" is not enough: "No email found
         # matching: <keyword>" is also a failure to reach a saved draft, and
         # does not start with "Error" either. `success_text` is the one
@@ -1305,6 +1477,11 @@ tell application "Mail"
             output_text = verification + "\n" + output_text
         return output_text
     except subprocess.TimeoutExpired:
+        if effective_mode == "send":
+            return (
+                "Error: Reply script timed out. The reply may or may not have "
+                "been sent; check the Sent mailbox before retrying."
+            )
         return "Error: Reply script timed out"
     except TimeoutError:
         return MAIL_AUTOMATION_BUSY_ERROR
@@ -1532,6 +1709,16 @@ def compose_email(
     return result
 
 
+def _forward_target_desc(message_id, internet_message_id, subject_keyword) -> str:
+    """How a "no email found" line names what forward_email looked for
+    (already escaped for AppleScript)."""
+    if message_id:
+        return f"id {message_id}"
+    if internet_message_id:
+        return f"Message-ID {escape_applescript(internet_message_id[1])}"
+    return escape_applescript(subject_keyword)
+
+
 def _forward_as_hidden_draft(
     account: str,
     to: str,
@@ -1542,6 +1729,7 @@ def _forward_as_hidden_draft(
     bcc: Optional[str],
     sender_override: Optional[str],
     message_id: Optional[str],
+    internet_message_id: Optional[Tuple[str, str]] = None,
 ) -> str:
     """forward_email(mode="draft"): save a forward without opening a window.
 
@@ -1558,7 +1746,7 @@ def _forward_as_hidden_draft(
                 f'with properties {{address:"{escape_applescript(addr)}"}}\n'
             )
     note = f"{message.rstrip()}\n\n" if message else ""
-    target_desc = f"id {message_id}" if message_id else escape_applescript(subject_keyword)
+    target_desc = _forward_target_desc(message_id, internet_message_id, subject_keyword)
     sender_script = _compose_sender_script(
         "forwardMessage", "targetAccount", sender_override
     )
@@ -1570,9 +1758,11 @@ tell application "Mail"
     try
         set targetAccount to account "{escape_applescript(account)}"
         {build_mailbox_ref(mailbox, account_var="targetAccount")}
-        {_find_message_script(message_id, subject_keyword, "targetMailbox")}
+        {_find_message_script(message_id, subject_keyword, "targetMailbox", internet_message_id=internet_message_id)}
 
-        if foundMessage is missing value then
+        if ambiguousCount is greater than 1 then
+            set outputText to "{_AMBIGUOUS_ID_MARKER}"
+        else if foundMessage is missing value then
             set outputText to outputText & "⚠ No email found matching: {target_desc}" & return
         else
             set messageSubject to subject of foundMessage
@@ -1650,7 +1840,8 @@ tell application "Mail"
 end tell
 '''
     try:
-        return run_applescript(script)
+        output_text = run_applescript(script)
+        return _compose_window_failure(output_text, "forward") or output_text
     except TimeoutError:
         return MAIL_AUTOMATION_BUSY_ERROR
     finally:
@@ -1670,6 +1861,7 @@ def forward_email(
     from_address: Optional[str] = None,
     mode: str = "send",
     message_id: Optional[str] = None,
+    internet_message_id: Optional[str] = None,
 ) -> str:
     """
     Forward an email to one or more recipients.
@@ -1677,7 +1869,7 @@ def forward_email(
     Args:
         account: Account name (e.g., "Gmail", "Work")
         to: Recipient email address(es), comma-separated for multiple
-        subject_keyword: Keyword to search for in email subjects (ignored with message_id)
+        subject_keyword: Keyword to search for in email subjects. Ignored when message_id or internet_message_id is given; required otherwise.
         message: Optional message to add before forwarded content
         mailbox: Mailbox to search in (default: "INBOX")
         cc: Optional CC recipients, comma-separated for multiple
@@ -1685,6 +1877,7 @@ def forward_email(
         from_address: Optional sender address to use when forwarding. Must be one of the account's configured email addresses. When omitted, Mail uses the account's default "Send new messages from" setting.
         mode: "send" (default), "open" (Mail's own forward in a compose window, left for review, not sent), or "draft" (saved to Drafts without opening a window). A draft is rebuilt from the original: its plain-text body under a "Begin forwarded message:" header, with copies of the original attachments. It has no HTML formatting.
         message_id: Numeric internal Mail id returned by search_emails; overrides subject_keyword
+        internet_message_id: Optional RFC Message-ID of the exact message to forward (with or without angle brackets), as returned by search_emails. Takes precedence over subject_keyword; pass it or message_id, not both. Searched only in `mailbox`; no match or more than one match is an error and nothing is created.
 
     Returns:
         Confirmation message with details of forwarded email
@@ -1702,8 +1895,17 @@ def forward_email(
     message_id, id_error = _normalize_message_id(message_id)
     if id_error:
         return id_error
-    if not message_id and not subject_keyword:
-        return "Error: subject_keyword or message_id is required"
+
+    spellings = _message_id_spellings(internet_message_id)
+    if internet_message_id is not None and internet_message_id.strip() and not spellings:
+        return "Error: internet_message_id is not a valid Message-ID."
+    if message_id and spellings:
+        return "Error: pass message_id or internet_message_id, not both"
+    if not message_id and not spellings and not subject_keyword.strip():
+        return "Error: subject_keyword, message_id or internet_message_id is required"
+    # A draft or an opened forward can be addressed later in Mail, as before.
+    if mode == "send" and not to.strip():
+        return "Error: 'to' is required to send a forward."
 
     message = _strip_cdata_wrappers(message)
 
@@ -1714,7 +1916,7 @@ def forward_email(
     if mode == "draft":
         return _forward_as_hidden_draft(
             account, to, subject_keyword, message, mailbox, cc, bcc,
-            sender_override, message_id,
+            sender_override, message_id, spellings,
         )
 
     # Escape all user inputs for AppleScript
@@ -1723,6 +1925,9 @@ def forward_email(
     safe_to = escape_applescript(to)
     safe_mailbox = escape_applescript(mailbox)
     escaped_message = escape_applescript(message) if message else ""
+    find_script = _find_message_script(
+        message_id, subject_keyword, "targetMailbox", internet_message_id=spellings
+    )
 
     sender_script = _compose_sender_script(
         "forwardMessage", "targetAccount", sender_override
@@ -1785,7 +1990,12 @@ def forward_email(
         fwd_html_paste_script = f"""
                 set visible of forwardMessage to true
                 activate
-                delay 1.5
+
+                -- The paste is a blind Cmd+V: only fire it once Mail is
+                -- frontmost and its front window is THIS forward. Otherwise
+                -- raise, and the handler below closes the forward unsent.
+                {_await_window_focus_script("forwardWindowID")}
+                delay 0.8
 
                 -- Place the prepended note on the clipboard as RTF (rendered)
                 -- plus a plain-text fallback, instead of raw HTML source which
@@ -1818,12 +2028,16 @@ def forward_email(
             end try"""
 
     if mode == "send":
-        finish_script = "send forwardMessage"
+        # A sent message closes its window; one still open means the send
+        # did not go through, so don't report success.
+        finish_script = "send forwardMessage\n" + _await_send_completed_script(
+            "forwardWindowID"
+        )
         success_text = "Email forwarded successfully."
     else:  # open: leave Mail's compose window up for review
         finish_script = "set visible of forwardMessage to true\n            activate"
         success_text = "Forward opened in Mail for review. Edit and send when ready."
-    target_desc = f"id {message_id}" if message_id else safe_subject_keyword
+    target_desc = _forward_target_desc(message_id, spellings, subject_keyword)
 
     use_frameworks = ""
     if message:
@@ -1836,6 +2050,7 @@ use scripting additions
     script = f'''{use_frameworks}
 tell application "Mail"
     set outputText to "{header_text}" & return & return
+    set forwardWindowID to missing value
 
     try
         set targetAccount to account "{safe_account}"
@@ -1850,15 +2065,18 @@ tell application "Mail"
             end if
         end try
 
-        {_find_message_script(message_id, subject_keyword, "targetMailbox")}
+        {find_script}
 
         if foundMessage is not missing value then
             set messageSubject to subject of foundMessage
             set messageSender to sender of foundMessage
             set messageDate to date received of foundMessage
 
-            -- Create forward
+            -- Create forward. Remember which windows exist first, so the
+            -- forward's own window can be identified (and closed) by id.
+            {_WINDOW_SNAPSHOT_SCRIPT}
             set forwardMessage to forward foundMessage with opening window
+            {_own_window_capture_script("forwardWindowID", "forward")}
 
             {sender_script}
 
@@ -1894,6 +2112,9 @@ tell application "Mail"
 
     script += f"""
             else
+                if ambiguousCount is greater than 1 then
+                    return "{_AMBIGUOUS_ID_MARKER}"
+                end if
                 set outputText to outputText & "⚠ No email found matching: {target_desc}" & return
             end if
 
@@ -1902,6 +2123,11 @@ tell application "Mail"
                 {fwd_html_cleanup_script}
             end try
             {fwd_clipboard_restore_on_error}
+            -- Discard a half-built forward, but only the window this script opened.
+            {_close_own_window_script("forwardWindowID")}
+            if errMsg is "{_NO_FOCUS_MARKER}" then return "{_NO_FOCUS_MARKER}"
+            if errMsg is "{_NOT_SENT_MARKER}" then return "{_NOT_SENT_MARKER}"
+            if forwardWindowID is not missing value then return "Error: " & errMsg & return & "Any forward window this call still had open was closed without saving."
             return "Error: " & errMsg
         end try
 
@@ -1917,15 +2143,21 @@ tell application "Mail"
                     ["osascript", "-"],
                     input=script.encode("utf-8"),
                     capture_output=True,
-                    timeout=30,
+                    timeout=45,
                 )
             if result.returncode != 0:
                 stderr = result.stderr.decode("utf-8", errors="replace").strip()
                 return f"Error forwarding email: {stderr}"
-            return result.stdout.decode("utf-8", errors="replace").strip()
+            output_text = result.stdout.decode("utf-8", errors="replace").strip()
         else:
-            return run_applescript(script)
+            output_text = run_applescript(script)
+        return _compose_window_failure(output_text, "forward") or output_text
     except subprocess.TimeoutExpired:
+        if mode == "send":
+            return (
+                "Error: Forward script timed out. The forward may or may not "
+                "have been sent; check the Sent mailbox before retrying."
+            )
         return "Error: Forward script timed out"
     except TimeoutError:
         return MAIL_AUTOMATION_BUSY_ERROR
