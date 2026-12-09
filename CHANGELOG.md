@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `reply_to_email` and `forward_email` now paste the text only once Mail is frontmost and the window they opened themselves is in front. If Mail can't get focus (for example a locked screen), nothing is pasted or sent, the call returns an error and the half-built window is closed by id, never `window 1`. `forward_email` identifies its own window the same way `reply_to_email` does (#157) and no longer pastes its note blindly after a fixed delay. After a send, both check that the compose window is gone; if it is still open after 5 seconds they report that the send could not be confirmed, leave that window open and ask you to check it and Sent before retrying, instead of claiming success. `reply_to_email` refuses to send or save a reply with no text and no attachments before touching Mail. A timeout in send mode now says the message may have gone out (#163 by @herbeckrobin, toward #80).
+
 ## [3.4.0] - 2026-12-02
 
 Prepares the plugin for the Claude plugin directory. Also includes reply drafts that no longer close the frontmost Mail window, windowless, id-addressed drafts, forward draft/open modes, faster bounded `body_text` search, trash by message id and Codex setup docs.
