@@ -47,7 +47,8 @@ _COMPOSE_FONT_STYLE = (
 _NO_FOCUS_MARKER = "AMMCP_NO_FOCUS"
 # Returned when `send` was issued but the compose window is still open
 # afterwards. A sent message closes its window, so an open one means the send
-# did not go through (e.g. the pasted text ended up in a recipient field).
+# is not confirmed (e.g. the pasted text ended up in a recipient field, or
+# Mail is showing a prompt). The window is left open for the user.
 _NOT_SENT_MARKER = "AMMCP_NOT_SENT"
 
 
@@ -81,9 +82,9 @@ def _await_window_focus_script(id_var):
 def _await_send_completed_script(id_var):
     """AppleScript (inside `tell application "Mail"`) to run right after `send`.
     A sent message closes its compose window; if the window with `id_var` is
-    still there after ~5s the send did not happen, so raise `_NOT_SENT_MARKER`
-    instead of letting the caller report success. The error handler then
-    closes that window by id, unsaved."""
+    still there after ~5s the send is not confirmed, so raise
+    `_NOT_SENT_MARKER` instead of letting the caller report success. The
+    error handler leaves that window open."""
     return f"""set stillOpen to true
             repeat 50 times
                 try
@@ -98,10 +99,14 @@ def _await_send_completed_script(id_var):
 
 
 def _close_own_window_script(id_var):
-    """AppleScript that discards the compose window this script opened and
-    nothing else. Closing by id (never `window 1`) means a window the user
-    already had open can't be hit."""
-    return f"""if {id_var} is not missing value then
+    """AppleScript (inside an `on error errMsg` handler) that discards the
+    compose window this script opened and nothing else. Closing by id (never
+    `window 1`) means a window the user already had open can't be hit.
+
+    The window is left alone when the send could not be confirmed: Mail may
+    still be sending or be showing a prompt, and closing it unsaved would
+    either discard the text or race a send that is about to go out."""
+    return f"""if {id_var} is not missing value and errMsg is not "{_NOT_SENT_MARKER}" then
                 try
                     close (window id {id_var}) saving no
                 end try
@@ -110,9 +115,14 @@ def _close_own_window_script(id_var):
 
 def _compose_window_failure(output_text, action):
     """Map a no-focus / not-sent marker from a reply or forward script to an
-    error message, or return None when the output is a normal result."""
-    output_text = output_text or ""
-    if _NO_FOCUS_MARKER in output_text:
+    error message, or return None when the output is a normal result.
+
+    The marker must be the whole output. A normal result quotes the original
+    subject, which the sender controls, so a substring match would let a
+    subject containing a marker turn a completed send into an "error" and
+    invite a second send."""
+    output_text = (output_text or "").strip()
+    if output_text == _NO_FOCUS_MARKER:
         return (
             f"Error: Mail could not be brought to the front, so the {action} "
             "text could not be inserted. Nothing was sent. The unfinished "
@@ -120,12 +130,13 @@ def _compose_window_failure(output_text, action):
             "autosaved it, an empty draft may remain in Drafts. Unlock the "
             "screen and retry."
         )
-    if _NOT_SENT_MARKER in output_text:
+    if output_text == _NOT_SENT_MARKER:
         return (
-            f"Error: Mail did not send the {action}: its window was still open "
-            "after sending, so it was most likely not sent. That window was "
-            "closed without saving where Mail allowed it. Check the Sent "
-            "mailbox before retrying."
+            f"Error: could not confirm that Mail sent the {action}: its window "
+            "was still open 5 seconds after sending. Mail may still be sending "
+            "it or may be showing a prompt, so it may or may not go out. The "
+            "window was left open. Check that window and the Outbox and Sent "
+            "mailboxes before retrying, so the message is not sent twice."
         )
     return None
 
@@ -1001,8 +1012,9 @@ def reply_to_email(
     body_html = _strip_cdata_wrappers(body_html)
 
     # An empty body would put an empty reply (just Mail's quote) into the
-    # thread, so refuse before any window is opened.
-    if not reply_body.strip() and not (body_html or "").strip():
+    # thread, so refuse before any window is opened. A reply that only
+    # carries attachments is still allowed.
+    if not reply_body.strip() and not (body_html or "").strip() and not attachments:
         return "Error: 'reply_body' is empty. Refusing to create a reply without text."
 
     sender_override, sender_error = _validate_from_address(account, from_address)
@@ -1344,14 +1356,15 @@ tell application "Mail"
             end try
             -- Discard a half-built reply, but only the window this script opened.
             {_close_own_window_script("replyWindowID")}
-            if errMsg contains "{_NO_FOCUS_MARKER}" then
+            if errMsg is "{_NO_FOCUS_MARKER}" then
                 set outputText to "{_NO_FOCUS_MARKER}"
-            else if errMsg contains "{_NOT_SENT_MARKER}" then
+            else if errMsg is "{_NOT_SENT_MARKER}" then
                 set outputText to "{_NOT_SENT_MARKER}"
             else if errMsg starts with "Could not identify the reply's own window" then
                 set outputText to "Error: " & errMsg
             else
                 set outputText to "Error: " & errMsg & return & "Please check that the account name is correct and the email exists."
+                if replyWindowID is not missing value then set outputText to outputText & return & "Any reply window this call still had open was closed without saving."
             end if
         end try
     end tell
@@ -2018,8 +2031,9 @@ tell application "Mail"
             {fwd_clipboard_restore_on_error}
             -- Discard a half-built forward, but only the window this script opened.
             {_close_own_window_script("forwardWindowID")}
-            if errMsg contains "{_NO_FOCUS_MARKER}" then return "{_NO_FOCUS_MARKER}"
-            if errMsg contains "{_NOT_SENT_MARKER}" then return "{_NOT_SENT_MARKER}"
+            if errMsg is "{_NO_FOCUS_MARKER}" then return "{_NO_FOCUS_MARKER}"
+            if errMsg is "{_NOT_SENT_MARKER}" then return "{_NOT_SENT_MARKER}"
+            if forwardWindowID is not missing value then return "Error: " & errMsg & return & "Any forward window this call still had open was closed without saving."
             return "Error: " & errMsg
         end try
 
