@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `reply_to_email` never found the reply's own window, so every reply (send, draft and open) stopped with "Could not identify the reply's own window (0 new Mail windows appeared)" and nothing was pasted. The window capture from #160 iterated the bare `(id of every window)` reference, which Mail rejects ("Can't make item 1 of id of every window into type specifier"), and a `try` hid the error. The ids are now copied into a list first.
+- `reply_to_email(mode="draft")` left the reply open behind Mail's "Save this message as a draft?" prompt instead of saving it: on Mail 16, `close window ... saving yes` asks rather than saves. The reply is now saved with `save` after the paste and its own window closed with `saving no`.
+- Mailbox lookups for `"Drafts"` now try localized names (`Borradores`, `Brouillons`, `Entwürfe`, ...), as `"INBOX"` already did, so reply drafts on Exchange or non-English accounts can be verified.
+
 ## [3.4.0] - 2026-12-02
 
 Prepares the plugin for the Claude plugin directory. Also includes reply drafts that no longer close the frontmost Mail window, windowless, id-addressed drafts, forward draft/open modes, faster bounded `body_text` search, trash by message id and Codex setup docs.
