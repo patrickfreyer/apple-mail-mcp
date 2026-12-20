@@ -196,6 +196,36 @@ class LocalizedInboxTests(unittest.TestCase):
         self.assertNotIn("__mailboxLookupName", script)
 
 
+class LocalizedDraftsTests(unittest.TestCase):
+    def _script(self, mailbox):
+        with patch.object(
+            raw_source_tools, "run_applescript", return_value="raw"
+        ) as mock_run:
+            raw_source_tools.get_email_source(
+                account="Work",
+                message_id="abc@example.com",
+                mailbox=mailbox,
+            )
+        return mock_run.call_args[0][0]
+
+    def test_drafts_resolution_iterates_localized_names(self):
+        for requested in ("Drafts", "drafts"):
+            with self.subTest(mailbox=requested):
+                script = self._script(requested)
+                self.assertIn("__mailboxLookupName", script)
+                self.assertIn('"Drafts"', script)
+                self.assertIn('"Borradores"', script)
+                # English is tried first, so existing accounts are unaffected.
+                self.assertLess(script.index('"Drafts"'), script.index('"Borradores"'))
+                self.assertIn("no localized drafts match", script)
+                self.assertNotIn("no localized inbox match", script)
+
+    def test_other_mailboxes_keep_the_direct_lookup(self):
+        script = self._script("Archive")
+        self.assertIn('mailbox "Archive"', script)
+        self.assertNotIn("Borradores", script)
+
+
 class ErrorPassthroughTests(unittest.TestCase):
     def test_applescript_error_returns_are_not_post_processed(self):
         # AppleScript-layer error returns should pass straight through
