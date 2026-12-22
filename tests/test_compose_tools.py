@@ -237,16 +237,28 @@ class ValidateFromAddressTests(unittest.TestCase):
 
 
 class ComposeEmailSenderOverrideTests(unittest.TestCase):
-    def test_default_emits_single_alias_fallback_block(self):
+    def _capture_script(self, **kwargs):
         captured = []
 
-        def fake_run(script, timeout=120):
-            captured.append(script)
-            return "✓ Email sent successfully!"
+        def fake_run(cmd, **options):
+            captured.append(options["input"].decode("utf-8"))
+            return _make_subprocess_result(
+                stdout=b"Email saved as draft (HTML)\nDraft id: 123"
+            )
 
-        with patch(
-            "apple_mail_mcp.tools.compose.run_applescript",
-            side_effect=fake_run,
+        with (
+            patch(
+                "apple_mail_mcp.tools.compose._accessibility_error",
+                return_value=None,
+            ),
+            patch(
+                "apple_mail_mcp.tools.compose.subprocess.run",
+                side_effect=fake_run,
+            ),
+            patch(
+                "apple_mail_mcp.tools.compose.run_applescript",
+                return_value="default@example.com\nsecondary@example.org",
+            ),
         ):
             compose_tools.compose_email(
                 account="Work",
@@ -254,56 +266,40 @@ class ComposeEmailSenderOverrideTests(unittest.TestCase):
                 subject="Test",
                 body="Body",
                 mode="draft",
+                **kwargs,
             )
-
         self.assertEqual(len(captured), 1)
-        script = captured[0]
-        self.assertIn("email addresses of targetAccount", script)
+        return captured[0]
+
+    def test_default_emits_single_alias_fallback_block(self):
+        script = self._capture_script()
+        self.assertIn('email addresses of account "Work"', script)
         self.assertIn("if (count of emailAddrs) is 1 then", script)
         self.assertIn(
-            "set sender of newMessage to item 1 of emailAddrs", script
+            "set sender of newMsg to item 1 of emailAddrs", script
         )
-        self.assertNotIn('set sender of newMessage to "', script)
+        self.assertNotIn('set sender of newMsg to "', script)
 
     def test_injects_sender_when_from_address_is_valid(self):
-        scripts = []
-
-        def fake_run(script, timeout=120):
-            scripts.append(script)
-            if len(scripts) == 1:
-                return "default@example.com\nsecondary@example.org"
-            return "✓ Email sent successfully!"
-
-        with patch(
-            "apple_mail_mcp.tools.compose.run_applescript",
-            side_effect=fake_run,
-        ):
-            compose_tools.compose_email(
-                account="Work",
-                to="self@example.com",
-                subject="Test",
-                body="Body",
-                mode="draft",
-                from_address="secondary@example.org",
-            )
-
-        self.assertEqual(len(scripts), 2)
-        main_script = scripts[1]
+        script = self._capture_script(from_address="secondary@example.org")
         self.assertIn(
-            'set sender of newMessage to "secondary@example.org"', main_script
+            'set sender of newMsg to "secondary@example.org"', script
         )
-        self.assertNotIn("if (count of emailAddrs) is 1 then", main_script)
+        self.assertNotIn("email addresses of account", script)
 
     def test_rejects_invalid_from_address_without_sending(self):
-        scripts = []
-
-        def fake_run(script, timeout=120):
-            scripts.append(script)
-            return "default@example.com"
-
-        with patch(
-            "apple_mail_mcp.tools.compose.run_applescript",
-            side_effect=fake_run,
+        with (
+            patch(
+                "apple_mail_mcp.tools.compose._accessibility_error",
+                return_value=None,
+            ),
+            patch(
+                "apple_mail_mcp.tools.compose.subprocess.run"
+            ) as mock_subprocess,
+            patch(
+                "apple_mail_mcp.tools.compose.run_applescript",
+                return_value="default@example.com",
+            ),
         ):
             result = compose_tools.compose_email(
                 account="Work",
@@ -314,7 +310,7 @@ class ComposeEmailSenderOverrideTests(unittest.TestCase):
                 from_address="unknown@example.com",
             )
 
-        self.assertEqual(len(scripts), 1)
+        mock_subprocess.assert_not_called()
         self.assertTrue(result.startswith("Error: 'from_address'"))
 
 
@@ -654,16 +650,28 @@ class ForwardEmailSenderOverrideTests(unittest.TestCase):
 
 
 class ManageDraftsCreateSenderOverrideTests(unittest.TestCase):
-    def test_default_emits_single_alias_fallback_for_new_draft(self):
+    def _capture_script(self, **kwargs):
         captured = []
 
-        def fake_run(script, timeout=120):
-            captured.append(script)
-            return "✓ Draft created"
+        def fake_run(cmd, **options):
+            captured.append(options["input"].decode("utf-8"))
+            return _make_subprocess_result(
+                stdout=b"Email saved as draft (HTML)\nDraft id: 789"
+            )
 
-        with patch(
-            "apple_mail_mcp.tools.compose.run_applescript",
-            side_effect=fake_run,
+        with (
+            patch(
+                "apple_mail_mcp.tools.compose._accessibility_error",
+                return_value=None,
+            ),
+            patch(
+                "apple_mail_mcp.tools.compose.subprocess.run",
+                side_effect=fake_run,
+            ),
+            patch(
+                "apple_mail_mcp.tools.compose.run_applescript",
+                return_value="default@example.com\nsecondary@example.org",
+            ),
         ):
             compose_tools.manage_drafts(
                 account="Work",
@@ -671,55 +679,36 @@ class ManageDraftsCreateSenderOverrideTests(unittest.TestCase):
                 subject="Draft",
                 to="recipient@example.com",
                 body="Body",
+                **kwargs,
             )
-
         self.assertEqual(len(captured), 1)
-        script = captured[0]
+        return captured[0]
+
+    def test_default_emits_single_alias_fallback_for_new_draft(self):
+        script = self._capture_script()
+        self.assertIn('email addresses of account "Work"', script)
         self.assertIn("if (count of emailAddrs) is 1 then", script)
-        self.assertIn(
-            "set sender of newDraft to item 1 of emailAddrs", script
-        )
-        self.assertNotIn('set sender of newDraft to "', script)
+        self.assertIn("set sender of newMsg to item 1 of emailAddrs", script)
+        self.assertNotIn('set sender of newMsg to "', script)
 
     def test_injects_sender_when_from_address_is_valid(self):
-        scripts = []
-
-        def fake_run(script, timeout=120):
-            scripts.append(script)
-            if len(scripts) == 1:
-                return "default@example.com\nsecondary@example.org"
-            return "✓ Draft created"
-
-        with patch(
-            "apple_mail_mcp.tools.compose.run_applescript",
-            side_effect=fake_run,
-        ):
-            compose_tools.manage_drafts(
-                account="Work",
-                action="create",
-                subject="Draft",
-                to="recipient@example.com",
-                body="Body",
-                from_address="secondary@example.org",
-            )
-
-        self.assertEqual(len(scripts), 2)
-        main_script = scripts[1]
+        script = self._capture_script(from_address="secondary@example.org")
         self.assertIn(
-            'set sender of newDraft to "secondary@example.org"', main_script
+            'set sender of newMsg to "secondary@example.org"', script
         )
-        self.assertNotIn("if (count of emailAddrs) is 1 then", main_script)
+        self.assertNotIn("email addresses of account", script)
 
     def test_rejects_invalid_from_address_without_running_main_script(self):
-        scripts = []
-
-        def fake_run(script, timeout=120):
-            scripts.append(script)
-            return "default@example.com"
-
-        with patch(
-            "apple_mail_mcp.tools.compose.run_applescript",
-            side_effect=fake_run,
+        with (
+            patch(
+                "apple_mail_mcp.tools.compose._accessibility_error",
+                return_value=None,
+            ),
+            patch("apple_mail_mcp.tools.compose.subprocess.run") as mock_subprocess,
+            patch(
+                "apple_mail_mcp.tools.compose.run_applescript",
+                return_value="default@example.com",
+            ),
         ):
             result = compose_tools.manage_drafts(
                 account="Work",
@@ -730,63 +719,68 @@ class ManageDraftsCreateSenderOverrideTests(unittest.TestCase):
                 from_address="unknown@example.com",
             )
 
-        self.assertEqual(len(scripts), 1)
+        mock_subprocess.assert_not_called()
         self.assertTrue(result.startswith("Error: 'from_address'"))
 
 
 class ManageDraftsSendTests(unittest.TestCase):
-    def test_send_rebuilds_outgoing_message_instead_of_sending_stored_draft(self):
-        captured = []
+    QUERY = "\n".join(
+        [
+            "OK",
+            "Invoice",
+            "me@example.com",
+            "to@example.com",
+            "",
+            "",
+            "SGVsbG8gYm9keQ==",
+        ]
+    )
+
+    def _run_send(self, **kwargs):
+        scripts = []
 
         def fake_run(script, timeout=120):
-            captured.append(script)
-            return "✓ Draft sent successfully!"
+            scripts.append(script)
+            return self.QUERY if len(scripts) == 1 else "DELETED"
 
-        with patch(
-            "apple_mail_mcp.tools.compose.run_applescript",
-            side_effect=fake_run,
+        with (
+            patch(
+                "apple_mail_mcp.tools.compose._accessibility_error",
+                return_value=None,
+            ),
+            patch(
+                "apple_mail_mcp.tools.compose.run_applescript",
+                side_effect=fake_run,
+            ),
+            patch(
+                "apple_mail_mcp.tools.compose._send_html_email",
+                return_value="Email sent successfully (HTML)",
+            ) as mock_send,
         ):
             result = compose_tools.manage_drafts(
-                account="Work",
-                action="send",
-                draft_subject="Invoice",
+                account="Work", action="send", **kwargs
             )
+        return result, scripts, mock_send
 
-        self.assertEqual(result, "✓ Draft sent successfully!")
-        self.assertEqual(len(captured), 1)
-        script = captured[0]
-        self.assertNotIn("send foundDraft", script)
-        self.assertIn(
-            "set newMessage to make new outgoing message with properties "
-            "{subject:draftSubject, content:draftContent, visible:false}",
-            script,
-        )
-        self.assertIn("set sendResult to send newMessage", script)
-        self.assertIn("delete foundDraft", script)
-        self.assertIn("count of mail attachments of foundDraft", script)
-        self.assertIn("Draft has no To recipients; not sending.", script)
+    def test_send_pastes_draft_body_instead_of_setting_content(self):
+        result, scripts, mock_send = self._run_send(draft_subject="Invoice")
+        self.assertIn("✓ Draft sent successfully!", result)
+        mock_send.assert_called_once()
+        self.assertEqual(mock_send.call_args.kwargs["body_plain"], "Hello body")
+        self.assertEqual(mock_send.call_args.kwargs["mode"], "send")
+        query_script, delete_script = scripts
+        self.assertNotIn("content:draftContent", query_script)
+        self.assertNotIn("send foundDraft", query_script)
+        self.assertIn("count of mail attachments of foundDraft", query_script)
+        self.assertIn("delete foundDraft", delete_script)
 
     def test_send_with_draft_id_uses_direct_lookup(self):
-        captured = []
-
-        def fake_run(script, timeout=120):
-            captured.append(script)
-            return "✓ Draft sent successfully!"
-
-        with patch(
-            "apple_mail_mcp.tools.compose.run_applescript",
-            side_effect=fake_run,
-        ):
-            compose_tools.manage_drafts(
-                account="Work",
-                action="send",
-                draft_id="123",
-            )
-
-        script = captured[0]
-        self.assertIn("«class mssg» id 123 of draftsMailbox", script)
-        self.assertIn("delete foundDraft", script)
-        self.assertNotIn("send foundDraft", script)
+        result, scripts, _ = self._run_send(draft_id="123")
+        self.assertIn("✓ Draft sent successfully!", result)
+        query_script, delete_script = scripts
+        self.assertIn("«class mssg» id 123 of draftsMailbox", query_script)
+        self.assertIn("delete foundDraft", delete_script)
+        self.assertNotIn("send foundDraft", query_script)
 
     def test_send_requires_draft_subject_or_id(self):
         with patch("apple_mail_mcp.tools.compose.run_applescript") as mock_run:
@@ -847,6 +841,10 @@ class PasteFocusHardeningTests(unittest.TestCase):
 
     def _render_compose_html(self):
         with (
+            patch(
+                "apple_mail_mcp.tools.compose._accessibility_error",
+                return_value=None,
+            ),
             patch(
                 "apple_mail_mcp.tools.compose.subprocess.run",
                 return_value=_make_subprocess_result(),
@@ -940,6 +938,10 @@ class HtmlBodyNoDuplicatePasteTests(unittest.TestCase):
 
     def _render_compose(self):
         with (
+            patch(
+                "apple_mail_mcp.tools.compose._accessibility_error",
+                return_value=None,
+            ),
             patch(
                 "apple_mail_mcp.tools.compose.subprocess.run",
                 return_value=_make_subprocess_result(),
@@ -1141,9 +1143,21 @@ class ReadOnlyModeTests(unittest.TestCase):
         self.assertTrue(result.startswith("Error: Sending is disabled"))
 
     def test_compose_email_still_drafts(self):
-        with patch(
-            "apple_mail_mcp.tools.compose.run_applescript",
-            return_value="DRAFT SAVED",
+        with (
+            patch(
+                "apple_mail_mcp.tools.compose._accessibility_error",
+                return_value=None,
+            ),
+            patch(
+                "apple_mail_mcp.tools.compose.run_applescript",
+                return_value="DRAFT SAVED",
+            ),
+            patch(
+                "apple_mail_mcp.tools.compose.subprocess.run",
+                return_value=_make_subprocess_result(
+                    stdout=b"Email saved as draft (HTML)\nDraft id: 123"
+                ),
+            ),
         ):
             result = compose_tools.compose_email(
                 account="Work",
@@ -1194,9 +1208,21 @@ class ReadOnlyModeTests(unittest.TestCase):
         """Regression: the module used to bind READ_ONLY's value at import."""
         compose_tools.server.READ_ONLY = False
 
-        with patch(
-            "apple_mail_mcp.tools.compose.run_applescript",
-            return_value="SENT",
+        with (
+            patch(
+                "apple_mail_mcp.tools.compose._accessibility_error",
+                return_value=None,
+            ),
+            patch(
+                "apple_mail_mcp.tools.compose.run_applescript",
+                return_value="SENT",
+            ),
+            patch(
+                "apple_mail_mcp.tools.compose.subprocess.run",
+                return_value=_make_subprocess_result(
+                    stdout=b"Email sent successfully (HTML)"
+                ),
+            ),
         ):
             result = compose_tools.compose_email(
                 account="Work",

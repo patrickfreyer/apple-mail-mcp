@@ -5,10 +5,14 @@ import subprocess
 import tempfile
 import re
 import shutil
+import time
+import base64
 from email.message import EmailMessage
+from email.utils import parseaddr
 from html import escape as html_escape
 from pathlib import Path
 from typing import Optional, List, Tuple
+from urllib.parse import quote
 
 from apple_mail_mcp.annotations import local_write, sends_mail
 from apple_mail_mcp import server
@@ -179,6 +183,167 @@ def _build_html_from_text(text_body):
         f'<pre style="white-space: pre-wrap; margin: 0; {_COMPOSE_FONT_STYLE}">'
         + safe_body
         + "</pre></body></html>"
+    )
+
+
+ACCESSIBILITY_REQUIRED_ERROR = (
+    "Error: Accessibility permission is required for Mail automation. "
+    "Mail 16 wraps any body assigned through AppleScript's message 'content' "
+    "property in a quoted blockquote (which appears as purple quoted text). "
+    "To avoid that, apple-mail-mcp pastes the body into Mail's compose window "
+    "through System Events, which requires Accessibility access for the app "
+    "running this MCP server (System Settings -> Privacy & Security -> "
+    "Accessibility). No email was sent."
+)
+
+
+def _accessibility_error():
+    """Return an explanatory error when UI scripting is unavailable."""
+    try:
+        enabled = run_applescript(
+            'tell application "System Events" to return UI elements enabled'
+        )
+    except TimeoutError:
+        return MAIL_AUTOMATION_BUSY_ERROR
+    except Exception as exc:  # pragma: no cover - defensive around osascript
+        return f"{ACCESSIBILITY_REQUIRED_ERROR}\n\nDetails: {exc}"
+    if str(enabled).strip().lower() == "true":
+        return None
+    return ACCESSIBILITY_REQUIRED_ERROR
+
+
+def _plain_text_to_paste_html(text_body):
+    """Convert plain text to the HTML fragment pasted into Mail.
+
+    Unlike the legacy AppleScript ``content`` property, this HTML is put on
+    the pasteboard as RTF and pasted into the real compose editor, so Mail
+    does not wrap it in a quoted blockquote.
+    """
+    escaped = html_escape(text_body or "")
+    escaped = (
+        escaped.replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\u2028", "\n")
+        .replace("\u2029", "\n")
+    )
+    escaped = escaped.replace("\n", "<br>")
+    return (
+        f'<div style="{_COMPOSE_FONT_STYLE} line-height: 1.45; '
+        f'color: #111111;">{escaped}</div>'
+    )
+
+
+def _mailto_url(to, subject, body, cc=None, bcc=None):
+    """Build a clean mailto: URL for the no-Accessibility fallback."""
+    params = []
+    for key, value in (
+        ("subject", subject),
+        ("body", body),
+        ("cc", cc),
+        ("bcc", bcc),
+    ):
+        if value:
+            params.append(f"{key}={quote(str(value), safe='')}")
+    query = "&".join(params)
+    return "mailto:" + quote(to, safe="@,+-._") + ("?" + query if query else "")
+
+
+def _open_mailto_composer(url):
+    """Open Mail's clean mailto composer (no Accessibility required)."""
+    subprocess.run(["open", "-a", "Mail", url], check=True, timeout=30)
+
+
+def _draft_ids():
+    """Return the ids currently in Drafts as strings."""
+    script = '''
+    tell application "Mail"
+        set out to ""
+        try
+            repeat with d in (messages of drafts mailbox)
+                try
+                    set out to out & ((id of d) as string) & linefeed
+                end try
+            end repeat
+        end try
+        return out
+    end tell
+    '''
+    raw = run_applescript(script) or ""
+    return [line.strip() for line in raw.splitlines() if line.strip()]
+
+
+def _wait_for_autosaved_draft(subject, prior_ids, timeout_s=30):
+    """Wait for Mail's mailto composer to autosave a new draft; return its id."""
+    prior = {str(item) for item in (prior_ids or [])}
+    script = '''
+    tell application "Mail"
+        set out to ""
+        try
+            repeat with d in (messages of drafts mailbox)
+                try
+                    set out to out & ((id of d) as string) & tab & (subject of d as text) & linefeed
+                end try
+            end repeat
+        end try
+        return out
+    end tell
+    '''
+    wanted = (subject or "").strip().lower()
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        raw = run_applescript(script) or ""
+        for line in raw.splitlines():
+            draft_id, sep, draft_subject = line.partition("\t")
+            draft_id = draft_id.strip()
+            if not draft_id or draft_id in prior:
+                continue
+            if not wanted or wanted in draft_subject.lower():
+                return draft_id
+        time.sleep(0.5)
+    return None
+
+
+def _mailto_fallback(
+    to,
+    subject,
+    body,
+    cc=None,
+    bcc=None,
+    mode="open",
+    sender_override=None,
+    draft_success_text=(
+        "✓ Draft created via a clean mailto composer (no Accessibility required)."
+    ),
+):
+    """Open Mail's clean mailto composer when Accessibility is unavailable."""
+    if sender_override:
+        return (
+            f"{ACCESSIBILITY_REQUIRED_ERROR}\n\n"
+            "'from_address' cannot be applied when opening a mailto "
+            "composer without Accessibility."
+        )
+    url = _mailto_url(to, subject, body, cc=cc, bcc=bcc)
+    prior_ids = _draft_ids() if mode == "draft" else []
+    try:
+        _open_mailto_composer(url)
+    except Exception as exc:
+        return f"Error opening Mail compose window: {exc}"
+    if mode == "open":
+        return (
+            "✓ Email opened in Mail for review via a clean mailto composer "
+            "(no Accessibility required). Send it from Mail when ready."
+        )
+    draft_id = _wait_for_autosaved_draft(subject, prior_ids)
+    if draft_id:
+        return (
+            f"{draft_success_text}\n"
+            f"Draft id: {draft_id}\n"
+            "Note: the composer window stays open; review and close it in Mail."
+        )
+    return (
+        "⚠ Opened a clean mailto composer for the draft, but could not verify "
+        "the autosaved draft id. The draft will appear in Drafts after Mail "
+        "autosaves it."
     )
 
 
@@ -406,6 +571,10 @@ def _send_html_email(
     pasteboard type, creates a compose window, tabs into the body, and
     pastes.  Then sends, saves as draft, or leaves open for review.
     """
+    accessibility_error = _accessibility_error()
+    if accessibility_error:
+        return accessibility_error
+
     safe_account = escape_applescript(account)
     escaped_subject = escape_applescript(subject)
 
@@ -428,24 +597,53 @@ def _send_html_email(
         "newMsg", f'account "{safe_account}"', sender_override
     )
 
-    # Mode-specific behaviour after paste
+    # Mode-specific behaviour after paste. Post-paste actions use Mail's
+    # scripting interface rather than synthetic keystrokes, so sending/saving
+    # cannot land in the wrong window.
     if mode == "send":
         post_paste_script = """
-            -- Send via keyboard shortcut
-            keystroke "d" using {command down, shift down}
-        """
-        success_text = "Email sent successfully (HTML)"
+-- Send through Mail's scripting interface (no keystroke needed).
+tell application "Mail"
+    set sendResult to send newMsg
+    if sendResult is false then error "Mail reported that the message could not be sent."
+end tell
+set outputText to "Email sent successfully (HTML)"
+"""
     elif mode == "draft":
         post_paste_script = """
-            -- Save as draft: Cmd+S then close
-            keystroke "s" using command down
-            delay 0.5
-        """
-        success_text = "Email saved as draft (HTML)"
+-- Save through Mail's scripting interface, verify the new draft id, then
+-- close the composer window without triggering a save sheet.
+set savedDraftID to ""
+tell application "Mail"
+    save newMsg
+    repeat 40 times
+        try
+            repeat with d in (messages of drafts mailbox)
+                if priorDraftIDs does not contain (id of d) then
+                    set savedDraftID to (id of d) as string
+                    exit repeat
+                end if
+            end repeat
+        end try
+        if savedDraftID is not "" then exit repeat
+        delay 0.25
+    end repeat
+    if composeWindowID is not missing value then
+        try
+            close window id composeWindowID saving no
+        end try
+    end if
+end tell
+if savedDraftID is not "" then
+    set outputText to "Email saved as draft (HTML)" & return & "Draft id: " & savedDraftID
+else
+    set outputText to "Email saved as draft (HTML)" & return & "Warning: draft id could not be verified."
+end if
+"""
     else:  # open
-        post_paste_script = "-- Leaving open for review"
-        success_text = (
-            "Email opened in Mail for review (HTML). Edit and send when ready."
+        post_paste_script = (
+            'set outputText to "Email opened in Mail for review (HTML). '
+            'Edit and send when ready."'
         )
 
     # Write HTML to temp file so the AppleScript can read it without
@@ -486,10 +684,20 @@ use scripting additions
 -- once rendered, once as literal tags; the RTF conversion fixes that.
 {_html_to_pasteboard_script(html_temp_path)}
 
--- Step 2: Create compose window (empty body so signature doesn't interfere).
--- Attachments are deliberately NOT added here — see Step 4b for why.
+-- Step 2: Create the compose window WITHOUT assigning `content`. Mail 16
+-- wraps any scripted content assignment (even "") in a quoted blockquote;
+-- pasting into the real editor avoids that purple quoted-body wrapper.
+set composeWindowID to missing value
+set priorDraftIDs to {{}}
+set priorWindowIDs to {{}}
 tell application "Mail"
-    set newMsg to make new outgoing message with properties {{subject:"{escaped_subject}", content:"", visible:true}}
+    try
+        set priorDraftIDs to id of every message of drafts mailbox
+    end try
+    try
+        set priorWindowIDs to id of every window
+    end try
+    set newMsg to make new outgoing message with properties {{subject:"{escaped_subject}", visible:true}}
     {sender_script}
     tell newMsg
         {to_lines}
@@ -497,6 +705,23 @@ tell application "Mail"
         {bcc_lines}
     end tell
     activate
+end tell
+
+-- Capture the new compose window's id so draft mode can close exactly that
+-- window after saving (and leave unrelated windows alone).
+tell application "Mail"
+    repeat 60 times
+        set currentWindowIDs to id of every window
+        repeat with i from 1 to count of currentWindowIDs
+            set wid to item i of currentWindowIDs
+            if priorWindowIDs does not contain wid then
+                set composeWindowID to wid
+                exit repeat
+            end if
+        end repeat
+        if composeWindowID is not missing value then exit repeat
+        delay 0.1
+    end repeat
 end tell
 
 -- Step 3: Wait for compose window to render
@@ -539,11 +764,7 @@ end tell
 {attachments_block}
 
 -- Step 4c: Final action (send / save draft / leave open)
-tell application "System Events"
-    tell process "Mail"
-        {post_paste_script}
-    end tell
-end tell
+{post_paste_script}
 
 -- Step 5: Clean up temp file
 do shell script "rm -f '{html_temp_path}'"
@@ -554,7 +775,7 @@ if oldClip is not missing value then
     pb's setString:oldClip forType:(current application's NSPasteboardTypeString)
 end if
 
-return "{success_text}"
+return outputText
 '''
 
     try:
@@ -1341,7 +1562,7 @@ def compose_email(
         cc: Optional CC recipients, comma-separated for multiple
         bcc: Optional BCC recipients, comma-separated for multiple
         attachments: Optional file paths to attach, comma-separated for multiple (e.g., "/path/to/file1.png,/path/to/file2.pdf")
-        mode: Delivery mode — "send" (send immediately, default), "draft" (save to Drafts without opening a window; the result gives the draft's id for manage_drafts), or "open" (open compose window for review before sending). With body_html, "draft" still uses a compose window, because the HTML body is pasted in.
+        mode: Delivery mode — "send" (send immediately, default), "draft" (save to Drafts; the result gives the draft's id for manage_drafts), or "open" (open compose window for review before sending). Bodies are pasted into Mail's compose editor so Mail 16 does not wrap them in a quoted/purple blockquote. Send and paste-based draft creation require Accessibility permission; without it, "open" and plain-text "draft" fall back to a clean mailto composer and "send" is refused instead of sending quoted text.
         body_html: Optional HTML body for rich formatting (bold, headings, links, colors). When provided, the email is sent as HTML. The plain 'body' field is still required as fallback text.
         from_address: Optional sender address to use for this message. Must be one of the account's configured email addresses. When omitted, Mail uses the account's default "Send new messages from" setting.
 
@@ -1383,153 +1604,46 @@ def compose_email(
             '''
             attachment_info += f"  {path}\n"
 
-    # --- HTML path: use NSPasteboard clipboard injection ---
-    if body_html:
-        return _send_html_email(
-            account=account,
-            to=to,
-            subject=subject,
-            body_plain=body,
-            body_html=body_html,
-            cc=cc,
-            bcc=bcc,
-            attachments_script=attachment_script,
-            attachment_info=attachment_info,
-            mode=mode,
-            sender_override=sender_override,
-        )
+    # --- Plain-text path: convert to HTML and use the paste path ---
+    # Mail 16 wraps any body assigned through AppleScript's `content`
+    # property in a quoted blockquote (purple quoted text). Paste plain text
+    # into the real compose editor as HTML/RTF instead.
+    if not body_html:
+        accessibility_error = _accessibility_error()
+        if accessibility_error:
+            if attachments:
+                return accessibility_error
+            if mode == "send":
+                return (
+                    f"{accessibility_error}\n\nNothing was sent. "
+                    'Use mode="open" or mode="draft" to open a clean composer, '
+                    "then send it from Mail."
+                )
+            return _mailto_fallback(
+                to,
+                subject,
+                body,
+                cc=cc,
+                bcc=bcc,
+                mode=mode,
+                sender_override=sender_override,
+            )
+        body_html = _plain_text_to_paste_html(body)
 
-    # --- Plain-text path: existing AppleScript approach ---
-    safe_account = escape_applescript(account)
-    escaped_subject = escape_applescript(subject)
-    escaped_body = escape_applescript(body)
-
-    # Build TO recipients (split comma-separated addresses)
-    to_script = ""
-    to_addresses = [addr.strip() for addr in to.split(",")]
-    for addr in to_addresses:
-        safe_addr = escape_applescript(addr)
-        to_script += f'''
-                make new to recipient at end of to recipients with properties {{address:"{safe_addr}"}}
-        '''
-
-    # Build CC recipients if provided
-    cc_script = ""
-    if cc:
-        cc_addresses = [addr.strip() for addr in cc.split(",")]
-        for addr in cc_addresses:
-            safe_addr = escape_applescript(addr)
-            cc_script += f'''
-                make new cc recipient at end of cc recipients with properties {{address:"{safe_addr}"}}
-            '''
-
-    # Build BCC recipients if provided
-    bcc_script = ""
-    if bcc:
-        bcc_addresses = [addr.strip() for addr in bcc.split(",")]
-        for addr in bcc_addresses:
-            safe_addr = escape_applescript(addr)
-            bcc_script += f'''
-                make new bcc recipient at end of bcc recipients with properties {{address:"{safe_addr}"}}
-            '''
-
-    safe_to = escape_applescript(to)
-    safe_cc = escape_applescript(cc) if cc else ""
-    safe_bcc = escape_applescript(bcc) if bcc else ""
-    safe_attachment_info = (
-        escape_applescript(attachment_info) if attachment_info else ""
+    # --- HTML and plain-text bodies both use NSPasteboard paste injection ---
+    return _send_html_email(
+        account=account,
+        to=to,
+        subject=subject,
+        body_plain=body,
+        body_html=body_html,
+        cc=cc,
+        bcc=bcc,
+        attachments_script=attachment_script,
+        attachment_info=attachment_info,
+        mode=mode,
+        sender_override=sender_override,
     )
-
-    sender_script = _compose_sender_script(
-        "newMessage", "targetAccount", sender_override
-    )
-
-    # Determine behavior per mode
-    snapshot_script = ""
-    result_lines = ""
-    if mode == "send":
-        header_text = "COMPOSING EMAIL"
-        visible = "false"
-        send_command = "send newMessage"
-        success_text = "✓ Email sent successfully!"
-    elif mode == "open":
-        header_text = "OPENING EMAIL FOR REVIEW"
-        visible = "true"
-        send_command = "activate"
-        success_text = "✓ Email opened in Mail for review. Edit and send when ready."
-    else:  # draft
-        # The message stays hidden and `save` files it in Drafts, so no
-        # window opens and none of the user's windows is touched.
-        header_text = "SAVING EMAIL AS DRAFT"
-        visible = "false"
-        snapshot_script = _DRAFT_SNAPSHOT_SCRIPT
-        send_command = _save_hidden_draft_script("newMessage")
-        success_text = "✓ Email saved as draft!"
-        result_lines = _draft_saved_lines(success_text)
-
-    if not result_lines:
-        result_lines = f'set outputText to outputText & "{success_text}" & return'
-
-    script = f'''
-    tell application "Mail"
-        set outputText to "{header_text}" & return & return
-
-        try
-            set targetAccount to account "{safe_account}"
-            {snapshot_script}
-
-            -- Create new outgoing message
-            set newMessage to make new outgoing message with properties {{subject:"{escaped_subject}", content:"{escaped_body}", visible:{visible}}}
-
-            {sender_script}
-
-            -- Add TO/CC/BCC recipients
-            tell newMessage
-                {to_script}
-                {cc_script}
-                {bcc_script}
-            end tell
-
-            -- Add attachments
-            tell newMessage
-                {attachment_script}
-            end tell
-
-            -- Send, save as draft, or leave open for review
-            {send_command}
-
-            {result_lines}
-            set outputText to outputText & "To: {safe_to}" & return
-            set outputText to outputText & "Subject: {escaped_subject}" & return
-    '''
-
-    if cc:
-        script += f"""
-            set outputText to outputText & "CC: {safe_cc}" & return
-    """
-
-    if bcc:
-        script += f"""
-            set outputText to outputText & "BCC: {safe_bcc}" & return
-    """
-
-    if attachments:
-        script += f'''
-            set outputText to outputText & "Attachments:" & return & "{safe_attachment_info}" & return
-    '''
-
-    script += f'''
-
-        on error errMsg
-            return "Error: " & errMsg & return & "Please check that the account name and email addresses are correct."
-        end try
-
-        return outputText
-    end tell
-    '''
-
-    result = run_applescript(script)
-    return result
 
 
 def _forward_as_hidden_draft(
@@ -1965,6 +2079,12 @@ def manage_drafts(
 
     Returns:
         Formatted output based on action
+
+    Notes:
+        ``create`` and ``send`` paste the body into Mail's compose editor to
+        avoid Mail 16 wrapping AppleScript ``content`` in a quoted/purple
+        blockquote. ``send`` requires Accessibility permission; ``create``
+        falls back to a clean mailto composer when Accessibility is unavailable.
     """
 
     body = _strip_cdata_wrappers(body)
@@ -2021,77 +2141,35 @@ def manage_drafts(
         if sender_error:
             return sender_error
 
-        escaped_subject = escape_applescript(subject)
-        escaped_body = escape_applescript(body)
-        safe_to = escape_applescript(to)
+        accessibility_error = _accessibility_error()
+        if accessibility_error:
+            return _mailto_fallback(
+                to,
+                subject,
+                body,
+                cc=cc,
+                bcc=bcc,
+                mode="draft",
+                sender_override=sender_override,
+                draft_success_text="✓ Draft created successfully!",
+            )
 
-        sender_script = _compose_sender_script(
-            "newDraft", "targetAccount", sender_override
+        result = _send_html_email(
+            account=account,
+            to=to,
+            subject=subject,
+            body_plain=body,
+            body_html=_plain_text_to_paste_html(body),
+            cc=cc,
+            bcc=bcc,
+            mode="draft",
+            sender_override=sender_override,
         )
-
-        # Build TO recipients (split comma-separated)
-        to_script = ""
-        to_addresses = [addr.strip() for addr in to.split(",")]
-        for addr in to_addresses:
-            safe_addr = escape_applescript(addr)
-            to_script += f'''
-                    make new to recipient at end of to recipients with properties {{address:"{safe_addr}"}}
-            '''
-
-        # Build CC recipients if provided
-        cc_script = ""
-        if cc:
-            cc_addresses = [addr.strip() for addr in cc.split(",")]
-            for addr in cc_addresses:
-                safe_addr = escape_applescript(addr)
-                cc_script += f'''
-                    make new cc recipient at end of cc recipients with properties {{address:"{safe_addr}"}}
-                '''
-
-        # Build BCC recipients if provided
-        bcc_script = ""
-        if bcc:
-            bcc_addresses = [addr.strip() for addr in bcc.split(",")]
-            for addr in bcc_addresses:
-                safe_addr = escape_applescript(addr)
-                bcc_script += f'''
-                    make new bcc recipient at end of bcc recipients with properties {{address:"{safe_addr}"}}
-                '''
-
-        script = f'''
-        tell application "Mail"
-            set outputText to "CREATING DRAFT" & return & return
-
-            try
-                set targetAccount to account "{safe_account}"
-                {_DRAFT_SNAPSHOT_SCRIPT}
-
-                -- Create new outgoing message (draft)
-                set newDraft to make new outgoing message with properties {{subject:"{escaped_subject}", content:"{escaped_body}", visible:false}}
-
-                {sender_script}
-
-                -- Add recipients
-                tell newDraft
-                    {to_script}
-                    {cc_script}
-                    {bcc_script}
-                end tell
-
-                -- Save to Drafts (don't send). The message stays hidden.
-                {_save_hidden_draft_script("newDraft")}
-
-                {_draft_saved_lines("✓ Draft created successfully!")}
-                set outputText to outputText & "Subject: {escaped_subject}" & return
-                set outputText to outputText & "To: {safe_to}" & return
-
-            on error errMsg
-                return "Error: " & errMsg
-            end try
-
-            return outputText
-        end tell
-        '''
+        if result.startswith("Error:") or result.startswith("⚠"):
+            return result
+        return result.replace(
+            "Email saved as draft (HTML)", "✓ Draft created successfully!", 1
+        )
 
     elif action == "send":
         if server.READ_ONLY:
@@ -2099,105 +2177,140 @@ def manage_drafts(
         if not draft_subject and not draft_id:
             return "Error: 'draft_subject' or 'draft_id' is required for sending drafts"
 
-        script = f'''
-        tell application "Mail"
-            set outputText to "SENDING DRAFT" & return & return
+        query_script = f'''
+use framework "Foundation"
+use scripting additions
+tell application "Mail"
+    try
+        set targetAccount to account "{safe_account}"
+        set draftsMailbox to mailbox "Drafts" of targetAccount
+        {find_draft_script}
 
+        if foundDraft is missing value then
+            return "NOT_FOUND"
+        end if
+
+        -- Refuse attachments rather than silently dropping them.
+        set attachmentCount to 0
+        try
+            set attachmentCount to count of mail attachments of foundDraft
+        end try
+        if attachmentCount > 0 then
+            return "ATTACHMENTS"
+        end if
+
+        set toList to {{}}
+        repeat with r in (to recipients of foundDraft)
+            try
+                set addr to address of r
+                if addr is not missing value and addr is not "" then set end of toList to addr
+            end try
+        end repeat
+        if (count of toList) is 0 then
+            return "NO_TO"
+        end if
+
+        set ccList to {{}}
+        repeat with r in (cc recipients of foundDraft)
+            try
+                set addr to address of r
+                if addr is not missing value and addr is not "" then set end of ccList to addr
+            end try
+        end repeat
+
+        set bccList to {{}}
+        repeat with r in (bcc recipients of foundDraft)
+            try
+                set addr to address of r
+                if addr is not missing value and addr is not "" then set end of bccList to addr
+            end try
+        end repeat
+
+        set draftSubject to subject of foundDraft
+        set draftSender to sender of foundDraft
+        if draftSender is missing value then set draftSender to ""
+        set draftContent to content of foundDraft
+        if draftContent is missing value then set draftContent to ""
+
+        set bodyData to (current application's NSString's stringWithString:(draftContent as text))'s dataUsingEncoding:(current application's NSUTF8StringEncoding)
+        set bodyB64 to bodyData's base64EncodedStringWithOptions:0
+
+        set AppleScript's text item delimiters to ", "
+        set toText to toList as text
+        set ccText to ccList as text
+        set bccText to bccList as text
+        set AppleScript's text item delimiters to ""
+        return "OK" & linefeed & (draftSubject as text) & linefeed & (draftSender as text) & linefeed & toText & linefeed & ccText & linefeed & bccText & linefeed & (bodyB64 as text)
+    on error errMsg
+        return "ERROR:" & errMsg
+    end try
+end tell
+'''
+        draft_data = run_applescript(query_script) or ""
+        if draft_data == "NOT_FOUND":
+            return f"⚠ No draft found matching: {draft_target}"
+        if draft_data == "ATTACHMENTS":
+            return (
+                "Error: This draft has attachments. AppleScript cannot resend a "
+                "stored draft without dropping its attachments. Open the draft "
+                'with action="open" and send it from Mail instead.'
+            )
+        if draft_data == "NO_TO":
+            return "Error: Draft has no To recipients; not sending."
+        if draft_data.startswith("ERROR:"):
+            return "Error: " + draft_data[len("ERROR:"):]
+        parts = draft_data.split("\n", 6)
+        if len(parts) != 7 or parts[0] != "OK":
+            return f"Error: Could not read draft fields: {draft_data}"
+        _, draft_subject, draft_sender, to_text, cc_text, bcc_text, body_b64 = parts
+        try:
+            draft_body = base64.b64decode(body_b64.strip()).decode(
+                "utf-8", errors="replace"
+            )
+        except Exception as exc:
+            return f"Error: Could not decode draft body: {exc}"
+        to_list = _split_addresses(to_text)
+        cc_list = _split_addresses(cc_text)
+        bcc_list = _split_addresses(bcc_text)
+
+        _, draft_sender_addr = parseaddr(draft_sender or "")
+        sender_override = draft_sender_addr or draft_sender.strip() or None
+        send_result = _send_html_email(
+            account=account,
+            to=", ".join(to_list),
+            subject=draft_subject,
+            body_plain=draft_body,
+            body_html=_plain_text_to_paste_html(draft_body),
+            cc=", ".join(cc_list) or None,
+            bcc=", ".join(bcc_list) or None,
+            mode="send",
+            sender_override=sender_override,
+        )
+        if send_result.startswith("Error:") or send_result.startswith("⚠"):
+            return send_result
+
+        delete_script = f'''
+        tell application "Mail"
             try
                 set targetAccount to account "{safe_account}"
                 set draftsMailbox to mailbox "Drafts" of targetAccount
                 {find_draft_script}
-
-                if foundDraft is missing value then
-                    return outputText & "⚠ No draft found matching: {draft_target}" & return
-                end if
-
-                set draftSubject to subject of foundDraft
-                set draftContent to content of foundDraft
-                set draftSender to sender of foundDraft
-
-                -- Mail's AppleScript `send` command only accepts outgoing
-                -- messages, not messages stored in the Drafts mailbox. Rebuild
-                -- an outgoing message from the stored draft's fields.
-                -- Refuse attachments rather than silently dropping them.
-                set attachmentCount to 0
-                try
-                    set attachmentCount to count of mail attachments of foundDraft
-                end try
-                if attachmentCount > 0 then
-                    return "Error: This draft has attachments. AppleScript cannot resend a stored draft without dropping its attachments. Open the draft with action=\\"open\\" and send it from Mail instead."
-                end if
-
-                set toList to {{}}
-                repeat with r in (to recipients of foundDraft)
-                    try
-                        set addr to address of r
-                        if addr is not missing value and addr is not "" then set end of toList to addr
-                    end try
-                end repeat
-                if (count of toList) is 0 then
-                    return "Error: Draft has no To recipients; not sending."
-                end if
-
-                set ccList to {{}}
-                repeat with r in (cc recipients of foundDraft)
-                    try
-                        set addr to address of r
-                        if addr is not missing value and addr is not "" then set end of ccList to addr
-                    end try
-                end repeat
-
-                set bccList to {{}}
-                repeat with r in (bcc recipients of foundDraft)
-                    try
-                        set addr to address of r
-                        if addr is not missing value and addr is not "" then set end of bccList to addr
-                    end try
-                end repeat
-
-                -- Build a real outgoing message from the stored draft's fields.
-                set newMessage to make new outgoing message with properties {{subject:draftSubject, content:draftContent, visible:false}}
-                if draftSender is not missing value and draftSender is not "" then
-                    set sender of newMessage to draftSender
-                end if
-                tell newMessage
-                    repeat with addr in toList
-                        make new to recipient at end of to recipients with properties {{address:addr}}
-                    end repeat
-                    repeat with addr in ccList
-                        make new cc recipient at end of cc recipients with properties {{address:addr}}
-                    end repeat
-                    repeat with addr in bccList
-                        make new bcc recipient at end of bcc recipients with properties {{address:addr}}
-                    end repeat
-                end tell
-
-                -- Send the rebuilt outgoing message.
-                set sendResult to send newMessage
-                if sendResult is false then
-                    return "Error: Mail reported that the draft could not be sent."
-                end if
-
-                -- Remove the original stored draft, now that sending succeeded.
-                set deletedDraft to false
-                try
-                    delete foundDraft
-                    set deletedDraft to true
-                end try
-
-                set outputText to outputText & "✓ Draft sent successfully!" & return
-                set outputText to outputText & "Subject: " & draftSubject & return
-                if deletedDraft is false then
-                    set outputText to outputText & "Note: the original draft may still be in Drafts." & return
-                end if
-
+                if foundDraft is missing value then return "NOT_FOUND"
+                delete foundDraft
+                return "DELETED"
             on error errMsg
-                return "Error: " & errMsg
+                return "ERROR:" & errMsg
             end try
-
-            return outputText
         end tell
         '''
+        try:
+            delete_result = run_applescript(delete_script) or ""
+        except Exception as exc:
+            delete_result = f"ERROR:{exc}"
+        output = "✓ Draft sent successfully!\n\n" + send_result
+        if delete_result.strip() != "DELETED":
+            output += "\nNote: the original draft may still be in Drafts."
+        return output
 
     elif action == "open":
         if not draft_subject and not draft_id:

@@ -157,7 +157,7 @@ claude mcp add apple-mail -- /bin/bash $(pwd)/start_mcp.sh
 ### Composition
 | Tool | Description |
 |------|-------------|
-| `compose_email` | Send new emails (plain text or HTML body) |
+| `compose_email` | Send new emails (plain text or HTML body); pastes into Mail's compose editor to avoid Mail 16's quoted/purple wrapper (send needs Accessibility) |
 | `reply_to_email` | Reply or reply-all with optional HTML body |
 | `forward_email` | Forward with optional message, CC/BCC; `mode="draft"` saves it without a window, keeping the original attachments |
 | `manage_drafts` | Create, list, open, send, and delete drafts, by subject or draft id |
@@ -294,7 +294,7 @@ cp -r plugin/skills/email-management ~/.claude/skills/email-management
 - Python 3.10+ and [uv](https://docs.astral.sh/uv/) for the plugin / uvx installs
 - `fastmcp` (+ optional `mcp-ui-server` for dashboard)
 - Claude Desktop or any MCP-compatible client
-- Mail.app permissions: Automation + Mail Data Access (grant in **System Settings > Privacy & Security > Automation**)
+- Mail.app permissions: Automation + Mail Data Access (grant in **System Settings > Privacy & Security > Automation**). Sending or pasting a body into Mail also needs **Accessibility** permission for the app running this MCP server (**System Settings > Privacy & Security > Accessibility**). Without Accessibility, `mode="open"` and plain-text `mode="draft"` fall back to a clean `mailto:` composer; `mode="send"` refuses rather than sending Mail 16's quoted/purple body.
 
 ## Troubleshooting
 
@@ -304,6 +304,8 @@ cp -r plugin/skills/email-management ~/.claude/skills/email-management
 | Slow searches | Set `include_content: false` and lower `max_results` |
 | Mailbox not found | Use exact folder names; nested folders use `/` separator (e.g., `Projects/Alpha`) |
 | Permission errors | Grant access in **System Settings > Privacy & Security > Automation** |
+| Accessibility permission required | Grant **Accessibility** access to the app running the MCP server (**System Settings > Privacy & Security > Accessibility**). Mail 16 wraps AppleScript `content` in a quoted/purple blockquote, so send/draft creation paste into Mail's editor instead; without Accessibility, `mode="open"`/plain-text `mode="draft"` use a clean `mailto:` composer and `mode="send"` is refused. |
+| Sent email body is purple/quoted | The MCP server pastes bodies into Mail's compose editor instead of setting AppleScript `content`. If you see a purple wrapper, check that Accessibility is granted and that you are running a version with the paste-based compose fix. |
 | Rich draft shows raw HTML | Use `create_rich_email_draft` instead of pasting HTML into `manage_drafts` or AppleScript `content` |
 
 ## Project Structure

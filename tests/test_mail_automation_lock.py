@@ -243,7 +243,7 @@ class TestComposeToolsReportBusyLock(unittest.TestCase):
             ),
             patch(
                 "apple_mail_mcp.tools.compose.run_applescript",
-                return_value="a@b.com",
+                return_value="true",
             ),
             patch("apple_mail_mcp.tools.compose.subprocess.run"),
         )

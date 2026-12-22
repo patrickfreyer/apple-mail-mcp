@@ -3,7 +3,7 @@
 import os
 import re
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from apple_mail_mcp.tools import compose as compose_tools
 
@@ -57,30 +57,58 @@ class WindowlessDraftMixin:
         self.assertNotIn(f"send {message_var}", script)
 
 
-class ComposeDraftTests(WindowlessDraftMixin, unittest.TestCase):
-    def test_draft_is_saved_without_a_window(self):
-        _, scripts = _capture(
-            lambda: compose_tools.compose_email(
+class ComposeDraftTests(unittest.TestCase):
+    def _capture_paste(self, mode):
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["script"] = kwargs["input"].decode("utf-8")
+            return MagicMock(
+                returncode=0,
+                stdout=(
+                    b"Email saved as draft (HTML)\nDraft id: 123\n"
+                    if mode == "draft"
+                    else b"Email sent successfully (HTML)"
+                ),
+                stderr=b"",
+            )
+
+        with (
+            patch(
+                "apple_mail_mcp.tools.compose._accessibility_error",
+                return_value=None,
+            ),
+            patch(
+                "apple_mail_mcp.tools.compose.subprocess.run",
+                side_effect=fake_run,
+            ),
+            patch("apple_mail_mcp.tools.compose.run_applescript"),
+        ):
+            result = compose_tools.compose_email(
                 account="Work",
                 to="someone@example.com",
                 subject="Test",
                 body="Body",
-                mode="draft",
+                mode=mode,
             )
-        )
-        script = scripts[-1]
-        self.assertWindowless(script)
-        self.assertSavesAndLocates(script, "newMessage")
-        self.assertIn('"Draft id: " & savedDraftID', script)
+        return result, captured["script"]
 
-    def test_send_mode_is_unchanged(self):
-        _, scripts = _capture(
-            lambda: compose_tools.compose_email(
-                account="Work", to="someone@example.com", subject="Test", body="Body"
-            )
-        )
-        self.assertIn("send newMessage", scripts[-1])
-        self.assertNotIn("priorDraftIDs", scripts[-1])
+    def test_draft_pastes_body_then_saves_and_closes_composer(self):
+        result, script = self._capture_paste("draft")
+        self.assertIn("Draft id: 123", result)
+        self.assertIn("NSPasteboardTypeRTF", script)
+        self.assertIn("save newMsg", script)
+        self.assertIn("close window id composeWindowID saving no", script)
+        self.assertIn("priorDraftIDs", script)
+        self.assertIn("visible:true", script)
+        self.assertNotIn('content:"', script)
+
+    def test_send_mode_pastes_body_and_sends_via_mail_scripting(self):
+        _, script = self._capture_paste("send")
+        self.assertIn("send newMsg", script)
+        self.assertIn("NSPasteboardTypeRTF", script)
+        self.assertNotIn('content:"', script)
+        self.assertNotIn('keystroke "d" using {command down, shift down}', script)
 
 
 class ManageDraftsByIdTests(WindowlessDraftMixin, unittest.TestCase):
@@ -90,22 +118,45 @@ class ManageDraftsByIdTests(WindowlessDraftMixin, unittest.TestCase):
         )
         self.assertIn('"   ID: " & (id of aDraft)', scripts[-1])
 
-    def test_create_saves_and_reports_id(self):
-        _, scripts = _capture(
-            lambda: compose_tools.manage_drafts(
+    def test_create_pastes_body_saves_and_reports_id(self):
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["script"] = kwargs["input"].decode("utf-8")
+            return MagicMock(
+                returncode=0,
+                stdout=b"Email saved as draft (HTML)\nDraft id: 789",
+                stderr=b"",
+            )
+
+        with (
+            patch(
+                "apple_mail_mcp.tools.compose._accessibility_error",
+                return_value=None,
+            ),
+            patch(
+                "apple_mail_mcp.tools.compose.subprocess.run",
+                side_effect=fake_run,
+            ),
+            patch("apple_mail_mcp.tools.compose.run_applescript"),
+        ):
+            result = compose_tools.manage_drafts(
                 account="Work",
                 action="create",
                 subject="Test",
                 to="someone@example.com",
                 body="Body",
             )
-        )
-        script = scripts[-1]
-        self.assertWindowless(script)
-        self.assertSavesAndLocates(script, "newDraft")
 
-    def test_open_delete_and_send_look_up_by_id(self):
-        for action in ("open", "delete", "send"):
+        self.assertIn("✓ Draft created successfully!", result)
+        self.assertIn("Draft id: 789", result)
+        script = captured["script"]
+        self.assertIn("NSPasteboardTypeRTF", script)
+        self.assertIn("save newMsg", script)
+        self.assertNotIn('content:"', script)
+
+    def test_open_and_delete_look_up_by_id(self):
+        for action in ("open", "delete"):
             with self.subTest(action=action):
                 _, scripts = _capture(
                     lambda action=action: compose_tools.manage_drafts(
@@ -117,6 +168,50 @@ class ManageDraftsByIdTests(WindowlessDraftMixin, unittest.TestCase):
                 self.assertIn("get id of foundDraft", script)
                 self.assertNotIn("every message of draftsMailbox", script)
                 self.assertIn("No draft found matching: id 123", script)
+
+    def test_send_looks_up_draft_by_id(self):
+        import base64
+
+        query = "\n".join(
+            [
+                "OK",
+                "Test",
+                "me@example.com",
+                "to@example.com",
+                "",
+                "",
+                base64.b64encode(b"Body").decode("ascii"),
+            ]
+        )
+        scripts = []
+
+        def fake_run(script, timeout=120):
+            scripts.append(script)
+            return query if len(scripts) == 1 else "DELETED"
+
+        with (
+            patch(
+                "apple_mail_mcp.tools.compose._accessibility_error",
+                return_value=None,
+            ),
+            patch(
+                "apple_mail_mcp.tools.compose.run_applescript",
+                side_effect=fake_run,
+            ),
+            patch(
+                "apple_mail_mcp.tools.compose._send_html_email",
+                return_value="Email sent successfully (HTML)",
+            ),
+        ):
+            result = compose_tools.manage_drafts(
+                account="Work", action="send", draft_id=" 123 "
+            )
+
+        self.assertIn("✓ Draft sent successfully!", result)
+        self.assertIn("«class mssg» id 123 of draftsMailbox", scripts[0])
+        self.assertIn("get id of foundDraft", scripts[0])
+        self.assertNotIn("every message of draftsMailbox", scripts[0])
+        self.assertIn("delete foundDraft", scripts[1])
 
     def test_subject_lookup_still_works(self):
         _, scripts = _capture(
@@ -253,24 +348,12 @@ class VerifiedSaveTests(unittest.TestCase):
     """A hidden draft is only reported as saved once it is found in Drafts."""
 
     def _scripts(self):
-        _, compose = _capture(
-            lambda: compose_tools.compose_email(
-                account="Work", to="a@example.com", subject="S", body="B", mode="draft"
-            )
-        )
-        _, create = _capture(
-            lambda: compose_tools.manage_drafts(
-                account="Work", action="create", subject="S", to="a@example.com", body="B"
-            )
-        )
         _, forward = _capture(
             lambda: compose_tools.forward_email(
                 account="Work", to="a@example.com", message_id="42", mode="draft"
             )
         )
         return {
-            "compose": (compose[-1], "✓ Email saved as draft!"),
-            "create": (create[-1], "✓ Draft created successfully!"),
             "forward": (forward[-1], "Forward saved as draft (not sent)."),
         }
 

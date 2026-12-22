@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `compose_email` (plain text), `manage_drafts(action="create")`, and
+  `manage_drafts(action="send")` no longer assign the outgoing body through
+  AppleScript's `content` property, which Mail 16 wraps in a quoted
+  `<blockquote>` (purple quoted text / `> ` prefixes on the recipient side).
+  Bodies now go through the RTF clipboard paste path already used for HTML
+  compose, and sending uses Mail's scripting `send` command instead of the
+  Cmd+Shift+D keystroke. `manage_drafts(action="send")` rebuilds the message
+  from the stored draft's subject, sender, recipients, and body, still refuses
+  drafts with attachments or no To recipients, and deletes the original draft
+  only after a successful send.
+- The paste path requires Accessibility permission for the app running the
+  MCP server. Without Accessibility, plain-text `mode="open"` and
+  `mode="draft"` (and `manage_drafts(action="create")`) fall back to a clean
+  `mailto:` composer, while `mode="send"` is refused instead of sending a
+  purple quoted body. Plain-text draft creation now uses a compose window
+  (matching the HTML draft path) instead of a hidden message.
+
 ## [3.4.0] - 2026-12-02
 
 Prepares the plugin for the Claude plugin directory. Also includes reply drafts that no longer close the frontmost Mail window, windowless, id-addressed drafts, forward draft/open modes, faster bounded `body_text` search, trash by message id and Codex setup docs.
