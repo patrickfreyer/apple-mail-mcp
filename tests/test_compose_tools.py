@@ -734,6 +734,73 @@ class ManageDraftsCreateSenderOverrideTests(unittest.TestCase):
         self.assertTrue(result.startswith("Error: 'from_address'"))
 
 
+class ManageDraftsSendTests(unittest.TestCase):
+    def test_send_rebuilds_outgoing_message_instead_of_sending_stored_draft(self):
+        captured = []
+
+        def fake_run(script, timeout=120):
+            captured.append(script)
+            return "✓ Draft sent successfully!"
+
+        with patch(
+            "apple_mail_mcp.tools.compose.run_applescript",
+            side_effect=fake_run,
+        ):
+            result = compose_tools.manage_drafts(
+                account="Work",
+                action="send",
+                draft_subject="Invoice",
+            )
+
+        self.assertEqual(result, "✓ Draft sent successfully!")
+        self.assertEqual(len(captured), 1)
+        script = captured[0]
+        self.assertNotIn("send foundDraft", script)
+        self.assertIn(
+            "set newMessage to make new outgoing message with properties "
+            "{subject:draftSubject, content:draftContent, visible:false}",
+            script,
+        )
+        self.assertIn("set sendResult to send newMessage", script)
+        self.assertIn("delete foundDraft", script)
+        self.assertIn("count of mail attachments of foundDraft", script)
+        self.assertIn("Draft has no To recipients; not sending.", script)
+
+    def test_send_with_draft_id_uses_direct_lookup(self):
+        captured = []
+
+        def fake_run(script, timeout=120):
+            captured.append(script)
+            return "✓ Draft sent successfully!"
+
+        with patch(
+            "apple_mail_mcp.tools.compose.run_applescript",
+            side_effect=fake_run,
+        ):
+            compose_tools.manage_drafts(
+                account="Work",
+                action="send",
+                draft_id="123",
+            )
+
+        script = captured[0]
+        self.assertIn("«class mssg» id 123 of draftsMailbox", script)
+        self.assertIn("delete foundDraft", script)
+        self.assertNotIn("send foundDraft", script)
+
+    def test_send_requires_draft_subject_or_id(self):
+        with patch("apple_mail_mcp.tools.compose.run_applescript") as mock_run:
+            result = compose_tools.manage_drafts(
+                account="Work",
+                action="send",
+            )
+
+        mock_run.assert_not_called()
+        self.assertEqual(
+            result, "Error: 'draft_subject' or 'draft_id' is required for sending drafts"
+        )
+
+
 class PasteFocusHardeningTests(unittest.TestCase):
     """Regression guard for the silent empty-send bug.
 

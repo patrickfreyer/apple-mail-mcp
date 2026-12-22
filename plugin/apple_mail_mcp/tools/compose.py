@@ -2108,17 +2108,87 @@ def manage_drafts(
                 set draftsMailbox to mailbox "Drafts" of targetAccount
                 {find_draft_script}
 
-                if foundDraft is not missing value then
-                    set draftSubject to subject of foundDraft
+                if foundDraft is missing value then
+                    return outputText & "⚠ No draft found matching: {draft_target}" & return
+                end if
 
-                    -- Send the draft
-                    send foundDraft
+                set draftSubject to subject of foundDraft
+                set draftContent to content of foundDraft
+                set draftSender to sender of foundDraft
 
-                    set outputText to outputText & "✓ Draft sent successfully!" & return
-                    set outputText to outputText & "Subject: " & draftSubject & return
+                -- Mail's AppleScript `send` command only accepts outgoing
+                -- messages, not messages stored in the Drafts mailbox. Rebuild
+                -- an outgoing message from the stored draft's fields.
+                -- Refuse attachments rather than silently dropping them.
+                set attachmentCount to 0
+                try
+                    set attachmentCount to count of mail attachments of foundDraft
+                end try
+                if attachmentCount > 0 then
+                    return "Error: This draft has attachments. AppleScript cannot resend a stored draft without dropping its attachments. Open the draft with action=\\"open\\" and send it from Mail instead."
+                end if
 
-                else
-                    set outputText to outputText & "⚠ No draft found matching: {draft_target}" & return
+                set toList to {{}}
+                repeat with r in (to recipients of foundDraft)
+                    try
+                        set addr to address of r
+                        if addr is not missing value and addr is not "" then set end of toList to addr
+                    end try
+                end repeat
+                if (count of toList) is 0 then
+                    return "Error: Draft has no To recipients; not sending."
+                end if
+
+                set ccList to {{}}
+                repeat with r in (cc recipients of foundDraft)
+                    try
+                        set addr to address of r
+                        if addr is not missing value and addr is not "" then set end of ccList to addr
+                    end try
+                end repeat
+
+                set bccList to {{}}
+                repeat with r in (bcc recipients of foundDraft)
+                    try
+                        set addr to address of r
+                        if addr is not missing value and addr is not "" then set end of bccList to addr
+                    end try
+                end repeat
+
+                -- Build a real outgoing message from the stored draft's fields.
+                set newMessage to make new outgoing message with properties {{subject:draftSubject, content:draftContent, visible:false}}
+                if draftSender is not missing value and draftSender is not "" then
+                    set sender of newMessage to draftSender
+                end if
+                tell newMessage
+                    repeat with addr in toList
+                        make new to recipient at end of to recipients with properties {{address:addr}}
+                    end repeat
+                    repeat with addr in ccList
+                        make new cc recipient at end of cc recipients with properties {{address:addr}}
+                    end repeat
+                    repeat with addr in bccList
+                        make new bcc recipient at end of bcc recipients with properties {{address:addr}}
+                    end repeat
+                end tell
+
+                -- Send the rebuilt outgoing message.
+                set sendResult to send newMessage
+                if sendResult is false then
+                    return "Error: Mail reported that the draft could not be sent."
+                end if
+
+                -- Remove the original stored draft, now that sending succeeded.
+                set deletedDraft to false
+                try
+                    delete foundDraft
+                    set deletedDraft to true
+                end try
+
+                set outputText to outputText & "✓ Draft sent successfully!" & return
+                set outputText to outputText & "Subject: " & draftSubject & return
+                if deletedDraft is false then
+                    set outputText to outputText & "Note: the original draft may still be in Drafts." & return
                 end if
 
             on error errMsg
