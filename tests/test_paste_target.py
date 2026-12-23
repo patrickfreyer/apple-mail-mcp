@@ -103,6 +103,28 @@ class PasteTargetTests(unittest.TestCase):
         self.assertNotIn(PASTE, script)
         self.assertNotIn("ammcpFocusBody", script)
 
+    def test_full_screen_dividers_are_not_taken_for_message_windows(self):
+        for name in WINDOWS:
+            with self.subTest(name=name):
+                script, _ = _render(name)
+                asked = script.index("closeable of window id candidateWindowID")
+                self.assertLess(
+                    asked, script.index("set end of newWindowIDs to candidateWindowID")
+                )
+        script, _ = _render("compose_email", mode="open", body_html=None)
+        self.assertIn("is not in idsBefore and (closeable of w)", script)
+
+    def test_forward_finds_localized_and_nested_mailboxes(self):
+        for mode in ("send", "open", "draft"):
+            for note in ("Hi", None):
+                with self.subTest(mode=mode, note=note):
+                    script, _ = _render("forward_email", mode=mode, message=note)
+                    self.assertIn('"Bandeja de entrada"', script)
+                    script, _ = _render(
+                        "forward_email", mode=mode, message=note, mailbox="A/B"
+                    )
+                    self.assertIn('mailbox "B" of', script)
+
     @unittest.skipUnless(shutil.which("osacompile"), "needs macOS")
     def test_generated_scripts_compile(self):
         for name in WINDOWS:

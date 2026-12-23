@@ -814,7 +814,14 @@ def _own_window_capture_script(id_var: str, what: str) -> str:
                 repeat with windowIDRef in currentWindowIDs
                     set candidateWindowID to contents of windowIDRef
                     if priorWindowIDs does not contain candidateWindowID then
-                        set end of newWindowIDs to candidateWindowID
+                        -- In full screen, Mail shows the new message in a split
+                        -- view and also lists its two dividers as windows. They
+                        -- can't be closed, unlike any message window.
+                        set isRealWindow to true
+                        try
+                            set isRealWindow to closeable of window id candidateWindowID
+                        end try
+                        if isRealWindow then set end of newWindowIDs to candidateWindowID
                     end if
                 end repeat
                 if (count of newWindowIDs) is greater than 0 then exit repeat
@@ -1587,7 +1594,8 @@ def _open_mailto_compose(account, to, subject, body, cc, bcc, sender_override):
         tell application "Mail"
             repeat with w in (get windows)
                 try
-                    if (id of w) is not in idsBefore then set end of found to (name of w)
+                    -- Full-screen split view dividers can't be closed: skip them.
+                    if (id of w) is not in idsBefore and (closeable of w) then set end of found to (name of w)
                 on error
                     -- Closing right now: count it as unknown, to stay safe.
                     set end of found to ""
@@ -2080,7 +2088,6 @@ def forward_email(
     safe_account = escape_applescript(account)
     safe_subject_keyword = escape_applescript(subject_keyword)
     safe_to = escape_applescript(to)
-    safe_mailbox = escape_applescript(mailbox)
     escaped_message = escape_applescript(message) if message else ""
 
     sender_script = _compose_sender_script(
@@ -2204,16 +2211,7 @@ tell application "Mail"
 
     try
         set targetAccount to account "{safe_account}"
-        -- Try to get mailbox
-        try
-            set targetMailbox to mailbox "{safe_mailbox}" of targetAccount
-        on error
-            if "{safe_mailbox}" is "INBOX" then
-                set targetMailbox to mailbox "Inbox" of targetAccount
-            else
-                error "Mailbox not found: {safe_mailbox}"
-            end if
-        end try
+        {build_mailbox_ref(mailbox, account_var="targetAccount")}
 
         {_find_message_script(message_id, subject_keyword, "targetMailbox")}
 
