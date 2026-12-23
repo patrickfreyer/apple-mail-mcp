@@ -1003,6 +1003,8 @@ class ClipboardRestoreTests(unittest.TestCase):
                 script = self._render(
                     compose_tools.reply_to_email, reply_body="Hi", mode=mode
                 )
+                # A `return` in the focus handlers does not leave the script.
+                script = script.replace(compose_tools._FOCUS_BODY_HANDLERS, "")
                 restore_at = script.rfind(self.RESTORE)
                 self.assertNotEqual(restore_at, -1)
                 self.assertEqual(self._return_lines(script[:restore_at]), [])
@@ -1530,7 +1532,10 @@ class ReplyWindowTargetingTests(unittest.TestCase):
         for mode in ("send", "draft", "open"):
             with self.subTest(mode=mode):
                 script = self._render(mode=mode)
-                self.assertNotRegex(script, r"\bwindow 1\b")
+                # The focus check only reads the front window to confirm that
+                # it is the reply; the script itself never acts on window 1.
+                rest = script.replace(compose_tools._FOCUS_BODY_HANDLERS, "")
+                self.assertNotRegex(rest, r"\bwindow 1\b")
 
     def test_window_ids_snapshotted_before_reply_and_captured_before_paste(self):
         for mode in ("send", "draft", "open"):

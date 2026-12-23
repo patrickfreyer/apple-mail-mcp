@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `forward_email` with a `message` pasted the note into the To field, replacing the recipient, and still reported success: Mail 16 puts the cursor there in a new forward. Forwards, replies and HTML messages now move the cursor to the body right before pasting and confirm that it is there, in their own window and with Mail in front. Otherwise nothing is sent and the result says so. This also covers another window or app coming to the front just before the paste, which put the text in the wrong message or nowhere.
 - `compose_email(mode="open")` with a plain-text body and no attachments no longer shows the text as a quotation (coloured in Apple Mail, `> ` in plain text). Mail 16 quotes any body set through AppleScript, so the window is now opened with Mail's `mailto` command and the sender is picked in its From menu. Picking it needs the Accessibility permission, a subject, and no other window with the same title; otherwise no sender is changed and the result asks you to check it. Mail may add the account's default signature to that window. The other plain-text modes still quote the body and now say so in their result (#88, #173 by @dvdsosa).
 
 ## [3.4.0] - 2026-12-23
