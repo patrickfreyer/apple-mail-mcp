@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- `compose_email(mode="open")` with a plain-text body and no attachments no longer shows the text as a quotation (coloured in Apple Mail, `> ` in plain text). Mail 16 quotes any body set through AppleScript, so the window is now opened with Mail's `mailto` command and the sender is picked in its From menu. Picking it needs the Accessibility permission, a subject, and no other window with the same title; otherwise no sender is changed and the result asks you to check it. The other plain-text modes still quote the body and now say so in their result (#88).
+- `compose_email(mode="open")` with a plain-text body and no attachments no longer shows the text as a quotation (coloured in Apple Mail, `> ` in plain text). Mail 16 quotes any body set through AppleScript, so the window is now opened with Mail's `mailto` command and the sender is picked in its From menu. Picking it needs the Accessibility permission, a subject, and no other window with the same title; otherwise no sender is changed and the result asks you to check it. Mail may add the account's default signature to that window. The other plain-text modes still quote the body and now say so in their result (#88, #173 by @dvdsosa).
 
 ## [3.4.0] - 2026-12-02
 

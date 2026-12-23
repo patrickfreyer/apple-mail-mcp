@@ -1323,7 +1323,8 @@ tell application "Mail"
 # https://github.com/patrickfreyer/apple-mail-mcp/issues/88.
 _QUOTED_BODY_WARNING = (
     "Warning: Mail 16 stores this body as quoted text (it shows coloured in "
-    "Apple Mail and with '> ' in plain-text clients)."
+    "Apple Mail and with '> ' in plain-text clients). The result above still "
+    "stands; do not retry because of this."
 )
 
 
@@ -1506,11 +1507,24 @@ def _open_mailto_compose(account, to, subject, body, cc, bcc, sender_override):
         end try
     end closeOpenMenus
     '''
-    status, _, detail = (run_applescript(script) or "").strip().partition("|")
+    try:
+        reply = run_applescript(script)
+    except Exception as exc:
+        # The lock's own TimeoutError means the script never started.
+        if isinstance(exc, TimeoutError) or "timed out" not in str(exc):
+            raise
+        return (
+            "Error: Mail did not answer in time. The email may already be open "
+            "in Mail, so check there before retrying. Nothing was sent."
+        )
+    status, _, detail = (reply or "").strip().partition("|")
     if status == "ERROR":
         return f"Error: {detail}\nPlease check that the account name is correct."
     if status not in ("OK", "SENDER", "UNVERIFIED"):
-        return "Error: Mail did not open a compose window. Nothing was sent."
+        return (
+            "Error: no new compose window was detected. It may still open, so "
+            "check Mail before retrying. Nothing was sent."
+        )
 
     lines = ["OPENING EMAIL FOR REVIEW", ""]
     wanted = sender_override or f"account {account}"
@@ -1564,7 +1578,7 @@ def compose_email(
         cc: Optional CC recipients, comma-separated for multiple
         bcc: Optional BCC recipients, comma-separated for multiple
         attachments: Optional file paths to attach, comma-separated for multiple (e.g., "/path/to/file1.png,/path/to/file2.pdf")
-        mode: Delivery mode — "send" (send immediately, default), "draft" (save to Drafts without opening a window; the result gives the draft's id for manage_drafts), or "open" (open compose window for review before sending). With body_html, "draft" still uses a compose window, because the HTML body is pasted in.
+        mode: Delivery mode — "send" (send immediately, default), "draft" (save to Drafts without opening a window; the result gives the draft's id for manage_drafts), or "open" (open compose window for review before sending; for plain text without attachments, choosing the sender needs the Accessibility permission, otherwise the result asks to check From). With body_html, "draft" still uses a compose window, because the HTML body is pasted in.
         body_html: Optional HTML body for rich formatting (bold, headings, links, colors). When provided, the email is sent as HTML. The plain 'body' field is still required as fallback text.
         from_address: Optional sender address to use for this message. Must be one of the account's configured email addresses. When omitted, Mail uses the account's default "Send new messages from" setting.
 

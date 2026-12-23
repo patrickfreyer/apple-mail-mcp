@@ -121,6 +121,39 @@ class ComposeOpenTests(unittest.TestCase):
             with self.subTest(reply=reply):
                 self.assertTrue(self._compose(reply)[0].startswith("Error"))
 
+    def test_a_window_that_was_not_seen_asks_to_check_before_retrying(self):
+        # `mailto` has already run by then, so the window may still appear.
+        result, _ = self._compose("NOWINDOW|")
+        self.assertIn("check Mail before retrying", result)
+
+    def test_timeout_says_the_window_may_be_open(self):
+        with patch.object(
+            compose_tools, "run_applescript",
+            side_effect=Exception("AppleScript execution timed out"),
+        ):
+            result = compose_tools.compose_email(
+                account="Work", to="a@x.es", subject="s", body="Hola", mode="open"
+            )
+        self.assertTrue(result.startswith("Error"))
+        self.assertIn("may already be open", result)
+
+    def test_other_script_errors_are_not_reported_as_a_timeout(self):
+        for exc in (Exception("AppleScript error: x"), TimeoutError("lock timed out")):
+            with self.subTest(exc=exc), patch.object(
+                compose_tools, "run_applescript", side_effect=exc
+            ), self.assertRaises(type(exc)):
+                compose_tools.compose_email(
+                    account="Work", to="a@x.es", subject="s", body="Hola", mode="open"
+                )
+
+    def test_recipients_cannot_add_fields(self):
+        url = compose_tools._mailto_url(
+            "a@x.es?bcc=b@x.es&cc=c@x.es", "s", "b", cc="c@x.es, d@x.es"
+        )
+        fields = parse_qs(urlsplit(url).query)
+        self.assertEqual(set(fields), {"cc", "subject", "body"})
+        self.assertEqual(fields["cc"], ["c@x.es,d@x.es"])
+
     def test_draft_mode_warns_about_the_quote(self):
         result, _ = self._compose("✓ Email saved as draft!", mode="draft")
         self.assertIn("quoted text", result)
