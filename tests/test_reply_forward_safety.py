@@ -373,7 +373,16 @@ class ComposeScriptStructureTests(unittest.TestCase):
 
     def test_draft_reply_closes_its_own_window_by_id(self):
         script = self._reply_script("draft")
-        self.assertIn("close window id replyWindowID saving yes", script)
+        self.assertIn("close window id replyWindowID saving no", script)
+        self.assertNotIn("saving yes", script)
+
+    def test_a_failed_draft_save_leaves_the_window_open(self):
+        # The error handler discards half-built windows with `saving no`. After
+        # a failed save that window holds the only copy of the reply.
+        script = self._reply_script("draft")
+        prefix = compose_tools._SAVE_FAILED_PREFIX
+        self.assertIn(f'error "{prefix}: " & saveErr', script)
+        self.assertIn(f'and not (errMsg starts with "{prefix}") then', script)
 
     def test_reply_focus_check_precedes_paste_and_send(self):
         script = self._reply_script("send")
@@ -482,7 +491,7 @@ class SendNotCompletedTests(unittest.TestCase):
                 self.assertIn(f'errMsg is "{NOT_SENT}"', script)
                 # An unconfirmed send must not close (and discard) the window.
                 self.assertIn(
-                    f'is not missing value and errMsg is not "{NOT_SENT}" then',
+                    f'is not missing value and errMsg is not "{NOT_SENT}" and not (',
                     script,
                 )
 
