@@ -535,7 +535,8 @@ def build_mailbox_ref(
 
     Handles:
     - Normal mailbox names (e.g. "Archive")
-    - INBOX / Inbox case variation
+    - INBOX / Inbox case variation and localized inbox names
+    - Localized names for "Drafts"
     - Nested mailbox paths using "/" separator (e.g. "Projects/2024")
 
     The resulting variable *var_name* will hold the resolved mailbox reference.
@@ -567,9 +568,11 @@ def build_mailbox_ref(
             end if'''
 
     # Same for "Drafts": an Exchange account on a Spanish system calls it
-    # "Borradores", so a literal lookup fails there.
+    # "Borradores", so a literal lookup fails there. The name as requested is
+    # tried first, so a folder spelled "DRAFTS" still resolves.
     if mailbox.lower() == "drafts":
-        name_list = ", ".join(f'"{n}"' for n in DRAFTS_NAMES)
+        names = [mailbox] + [n for n in DRAFTS_NAMES if n != mailbox]
+        name_list = ", ".join(f'"{n}"' for n in names)
         return f'''set {var_name} to missing value
             repeat with __mailboxLookupName in {{{name_list}}}
                 try

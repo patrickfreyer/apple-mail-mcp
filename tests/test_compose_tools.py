@@ -1571,12 +1571,26 @@ class ReplyWindowTargetingTests(unittest.TestCase):
         self.assertLess(save, close)
         self.assertNotIn("saving yes", script)
 
-    def test_draft_save_is_not_hidden_in_an_error_branch(self):
-        # If `save` fails the call must report an error, not "saved as draft".
+    def test_failed_draft_save_stops_before_closing_the_window(self):
+        # Swallowing a failed `save` and then closing with `saving no` would
+        # discard the reply and still print "saved as draft". The handler must
+        # re-raise, ahead of the close.
         script = self._render(mode="draft")
         save = script.index("save replyMessage")
-        close_try = script.rindex("try", 0, script.index("close window id replyWindowID"))
-        self.assertLess(save, close_try)
+        handler = script.index("on error saveErr", save)
+        reraise = script.index('error "Could not save the reply as a draft: "', handler)
+        end_try = script.index("end try", save)
+        close = script.index("close window id replyWindowID")
+        self.assertLess(handler, reraise)
+        self.assertLess(reraise, end_try)
+        self.assertLess(end_try, close)
+        # The save itself must not sit in a second, outer `try`: the only
+        # `try` opened between the paste and the save is its own.
+        between = script[script.rindex(self.PASTE, 0, save):save]
+        self.assertTrue(between.rstrip().endswith("try"))
+        self.assertIn("delay 0.5\n                try\n", script[:save][-60:])
+        # ...and the user isn't told to check the account name instead.
+        self.assertIn('errMsg starts with "Could not save the reply as a draft"', script)
 
     def test_window_capture_copies_the_ids_before_iterating(self):
         # Iterating the bare `(id of every window)` reference makes Mail fail
@@ -1605,7 +1619,7 @@ class ReplyWindowTargetingTests(unittest.TestCase):
         script = self._render(mode="send")
         handler = script[script.index("on error errMsg"):]
         self.assertLess(
-            handler.index('if errMsg starts with "Could not identify the reply\'s own window" then'),
+            handler.index('if errMsg starts with "Could not identify the reply\'s own window"'),
             handler.index("Please check that the account name is correct"),
         )
 

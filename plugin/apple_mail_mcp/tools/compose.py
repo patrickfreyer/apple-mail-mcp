@@ -1064,7 +1064,11 @@ def reply_to_email(
         post_paste_action = """
                 set savedReplySubject to subject of replyMessage
                 delay 0.5
-                save replyMessage
+                try
+                    save replyMessage
+                on error saveErr
+                    error "Could not save the reply as a draft: " & saveErr & ". Its window was left open in Mail; save or close it there before retrying."
+                end try
                 delay 0.5
                 try
                     close window id replyWindowID saving no
@@ -1258,7 +1262,7 @@ tell application "Mail"
                 {cleanup_script}
                 {html_cleanup_script}
             end try
-            if errMsg starts with "Could not identify the reply's own window" then
+            if errMsg starts with "Could not identify the reply's own window" or errMsg starts with "Could not save the reply as a draft" then
                 set outputText to "Error: " & errMsg
             else
                 set outputText to "Error: " & errMsg & return & "Please check that the account name is correct and the email exists."

@@ -220,6 +220,10 @@ class LocalizedDraftsTests(unittest.TestCase):
                 self.assertIn("no localized drafts match", script)
                 self.assertNotIn("no localized inbox match", script)
 
+    def test_the_name_as_requested_is_tried_first(self):
+        script = self._script("DRAFTS")
+        self.assertIn('{"DRAFTS", "Drafts", "Borradores"', script)
+
     def test_other_mailboxes_keep_the_direct_lookup(self):
         script = self._script("Archive")
         self.assertIn('mailbox "Archive"', script)
