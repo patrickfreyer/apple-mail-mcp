@@ -541,10 +541,12 @@ tell application "System Events"
     end repeat
     delay 0.5
     {_require_body_focus_script("messageWindowID", "message")}
+    -- Select all in body and paste HTML
+    tell process "Mail" to keystroke "a" using command down
+    delay 0.2
+    -- Check again without touching the selection: the focus may have moved.
+    {_require_body_focus_script("messageWindowID", "message", "ammcpBodyIsFocused")}
     tell process "Mail"
-        -- Select all in body and paste HTML
-        keystroke "a" using command down
-        delay 0.2
         keystroke "v" using command down
         delay 0.5
     end tell
@@ -862,35 +864,89 @@ end ammcpFindBody
 
 property ammcpLastFocusError : ""
 
+-- Mail also lists helper windows (split view dividers, the pop-up over a
+-- selection), sometimes first. Unlike message windows, they can't be closed.
+on ammcpFrontWindowID()
+    tell application "Mail"
+        repeat with w in (get windows)
+            if closeable of w then return id of w
+        end repeat
+    end tell
+    return missing value
+end ammcpFrontWindowID
+
+on ammcpCountLookalikes(ownWindowID)
+    tell application "Mail"
+        set ownTitle to name of window id ownWindowID
+        set ownBounds to bounds of window id ownWindowID
+        set lookalikes to 0
+        repeat with w in (get windows)
+            set otherTitle to name of w
+            set otherBounds to bounds of w
+            if otherTitle is ownTitle and otherBounds is ownBounds then set lookalikes to lookalikes + 1
+        end repeat
+    end tell
+    return lookalikes
+end ammcpCountLookalikes
+
 on ammcpFocusBody(ownWindowID)
     repeat 10 times
         set ammcpLastFocusError to ""
         try
-            tell application "Mail"
-                activate
-                if (id of window 1) is not ownWindowID then set index of window id ownWindowID to 1
-            end tell
+            tell application "Mail" to activate
+            if my ammcpFrontWindowID() is not ownWindowID then
+                tell application "Mail" to set index of window id ownWindowID to 1
+            end if
+            -- Mail can open two replies to one message exactly on top of each
+            -- other. Shift ours a little so that its frame identifies it.
+            if my ammcpCountLookalikes(ownWindowID) is greater than 1 then
+                tell application "Mail"
+                    set {leftEdge, topEdge, rightEdge, bottomEdge} to bounds of window id ownWindowID
+                    set bounds of window id ownWindowID to {leftEdge + 24, topEdge + 24, rightEdge, bottomEdge}
+                end tell
+            end if
             delay 0.2
             tell application "System Events" to tell process "Mail"
                 set messageBody to my ammcpFindBody(window 1, 0)
                 if messageBody is not missing value then set focused of messageBody to true
             end tell
             delay 0.2
-            tell application "Mail"
-                set ownInFront to ((id of window 1) is ownWindowID)
-                set ownTitle to name of window id ownWindowID
-            end tell
-            tell application "System Events" to tell process "Mail"
-                set focusedElement to value of attribute "AXFocusedUIElement"
-                set focusedTitle to name of (value of attribute "AXWindow" of focusedElement)
-                if ownInFront and frontmost and (role of focusedElement) is "AXWebArea" and focusedTitle is ownTitle then return true
-            end tell
+            if my ammcpBodyIsFocused(ownWindowID) then return true
         on error errMsg
             set ammcpLastFocusError to errMsg
         end try
     end repeat
     return false
 end ammcpFocusBody
+
+-- Changes nothing, so it can also run between Cmd+A and Cmd+V. Accessibility
+-- has no Mail window ids: the focused window is matched by title and frame,
+-- because two replies to the same message share the title.
+on ammcpBodyIsFocused(ownWindowID)
+    try
+        if my ammcpFrontWindowID() is not ownWindowID then return false
+        tell application "Mail"
+            set ownTitle to name of window id ownWindowID
+            set ownBounds to bounds of window id ownWindowID
+        end tell
+        tell application "System Events" to tell process "Mail"
+            if not frontmost then return false
+            set focusedElement to value of attribute "AXFocusedUIElement"
+            if (role of focusedElement) is not "AXWebArea" then return false
+            set focusedWindow to value of attribute "AXWindow" of focusedElement
+            if (name of focusedWindow) is not ownTitle then return false
+            set {leftEdge, topEdge} to position of focusedWindow
+            set {ownWidth, ownHeight} to size of focusedWindow
+        end tell
+        if {leftEdge, topEdge, leftEdge + ownWidth, topEdge + ownHeight} is not ownBounds then return false
+        if my ammcpCountLookalikes(ownWindowID) is not 1 then error "another message window has the same title and position."
+        set frontWindowID to my ammcpFrontWindowID()
+        return (frontWindowID is ownWindowID)
+    on error errMsg
+        set ammcpLastFocusError to errMsg
+        return false
+    end try
+end ammcpBodyIsFocused
 
 on ammcpFocusErrorDetail()
     if ammcpLastFocusError is "" then return ""
@@ -899,10 +955,12 @@ end ammcpFocusErrorDetail
 """
 
 
-def _require_body_focus_script(id_var: str, what: str) -> str:
+def _require_body_focus_script(
+    id_var: str, what: str, handler: str = "ammcpFocusBody"
+) -> str:
     """AppleScript that raises unless the cursor is in the body of `id_var`."""
     return (
-        f'if not my ammcpFocusBody({id_var}) then error "Could not place the '
+        f'if not my {handler}({id_var}) then error "Could not place the '
         f"cursor in the {what}'s body, so nothing was pasted or sent. The {what} "
         'may be left open in Mail; review or close it there." '
         "& my ammcpFocusErrorDetail()"

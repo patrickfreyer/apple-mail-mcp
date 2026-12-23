@@ -46,25 +46,51 @@ class PasteTargetTests(unittest.TestCase):
                     script, _ = _render(name, mode=mode)
                     self.assertEqual(script.count(PASTE), 1)
                     paste = script.index(PASTE)
+                    # HTML selects the body first, so its last check only reads.
+                    check = "BodyIsFocused" if name == "compose_email" else "FocusBody"
                     guard = script.rindex(
-                        f"if not my ammcpFocusBody({window}) then error", 0, paste
+                        f"if not my ammcp{check}({window}) then error", 0, paste
                     )
                     between = script[script.index("\n", guard):paste]
-                    self.assertNotIn("activate", between)
-                    self.assertNotIn("key code", between)
+                    for step in ("activate", "key code", "keystroke", "delay"):
+                        self.assertNotIn(step, between)
                     self.assertLess(
                         script.index(f"set {window} to item 1 of newWindowIDs"), guard
                     )
 
     def test_focus_check_confirms_window_app_and_field(self):
-        handler = compose_tools._FOCUS_BODY_HANDLERS
-        moved = handler.index("set focused of messageBody to true")
-        checked = handler.index("(id of window 1) is ownWindowID)", moved)
-        confirmed = handler.index("if ownInFront and frontmost and", checked)
-        self.assertIn(
-            'is "AXWebArea" and focusedTitle is ownTitle then return true',
-            handler[confirmed:],
+        handlers = compose_tools._FOCUS_BODY_HANDLERS
+        moved = handlers.index("set focused of messageBody to true")
+        self.assertLess(moved, handlers.index("if my ammcpBodyIsFocused(ownWindowID)"))
+        check = handlers[
+            handlers.index("on ammcpBodyIsFocused"):handlers.index("end ammcpBodyIsFocused")
+        ]
+        for step in ("set focused of", "activate", "set index", "keystroke", "delay"):
+            self.assertNotIn(step, check)
+        self.assertIn("if not frontmost then return false", check)
+        self.assertIn('is not "AXWebArea" then return false', check)
+        # The front window is read before and after looking at the focus.
+        self.assertLess(
+            check.index("if my ammcpFrontWindowID() is not ownWindowID"),
+            check.index("AXFocusedUIElement"),
         )
+        self.assertLess(
+            check.index("AXFocusedUIElement"),
+            check.index("set frontWindowID to my ammcpFrontWindowID()"),
+        )
+
+    def test_front_window_ignores_helper_windows(self):
+        # Selecting the body shows a helper window that Mail lists first.
+        handlers = compose_tools._FOCUS_BODY_HANDLERS
+        self.assertIn("if closeable of w then return id of w", handlers)
+        self.assertNotIn("id of window 1", handlers)
+
+    def test_same_title_windows_are_told_apart_by_their_frame(self):
+        handlers = compose_tools._FOCUS_BODY_HANDLERS
+        self.assertIn("is not ownBounds then return false", handlers)
+        self.assertIn("otherTitle is ownTitle and otherBounds is ownBounds", handlers)
+        shifted = handlers.index("set bounds of window id ownWindowID to {leftEdge + 24")
+        self.assertLess(shifted, handlers.index("set focused of messageBody to true"))
 
     def test_focus_failure_says_why(self):
         # A missing Accessibility permission must not look like a focus race.
