@@ -1347,8 +1347,9 @@ def _open_mailto_compose(account, to, subject, body, cc, bcc, sender_override):
     Mail's ``mailto`` command fills its native composer, which is the one
     route that leaves the body unquoted without typing or using the clipboard.
     It ignores the account, so the sender is then picked in the window's From
-    pop-up through Accessibility. If that fails the window stays open and the
-    result says the sender must be checked by hand.
+    pop-up through Accessibility. If that fails, or another window has the
+    same title, the window stays open and the result says the sender must be
+    checked by hand.
     """
     script = f'''
     tell application "Mail"
@@ -1386,6 +1387,14 @@ def _open_mailto_compose(account, to, subject, body, cc, bcc, sender_override):
     set currentFrom to ""
     try
         tell application "System Events" to tell process "Mail"
+            -- System Events has no Mail window ids, only titles. With two
+            -- windows of the same title, touching one could change the
+            -- sender of the user's other message, so touch neither.
+            set sameTitle to 0
+            repeat with w in windows
+                if (name of w) is newName then set sameTitle to sameTitle + 1
+            end repeat
+            if sameTitle is not 1 then return "SENDER|"
             set fromPopup to missing value
             repeat with w in windows
                 if (name of w) is newName then

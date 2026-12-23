@@ -54,6 +54,12 @@ class ComposeOpenTests(unittest.TestCase):
         self.assertIn("Could not set the sender", result)
         self.assertIn("other@x.es", result)
 
+    def test_duplicate_titles_stop_before_touching_a_sender(self):
+        _, scripts = self._compose("SENDER|")
+        guard = scripts[0].index('if sameTitle is not 1 then return "SENDER|"')
+        self.assertLess(guard, scripts[0].index("popup_from"))
+        self.assertLess(guard, scripts[0].index("AXPress"))
+
     def test_failures_are_errors(self):
         for reply in ("NOWINDOW|", "ERROR|no account", ""):
             with self.subTest(reply=reply):
