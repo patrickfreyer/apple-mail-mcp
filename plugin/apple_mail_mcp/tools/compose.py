@@ -50,6 +50,8 @@ _NO_FOCUS_MARKER = "AMMCP_NO_FOCUS"
 # is not confirmed (e.g. the pasted text ended up in a recipient field, or
 # Mail is showing a prompt). The window is left open for the user.
 _NOT_SENT_MARKER = "AMMCP_NOT_SENT"
+# A failed draft save: the reply window is left open, it holds the only copy.
+_SAVE_FAILED_PREFIX = "Could not save the reply as a draft"
 # Returned when an internet_message_id matches more than one message in the
 # mailbox. Nothing was opened, sent or saved.
 _AMBIGUOUS_ID_MARKER = "AMMCP_AMBIGUOUS_ID"
@@ -122,8 +124,9 @@ def _close_own_window_script(id_var):
 
     The window is left alone when the send could not be confirmed: Mail may
     still be sending or be showing a prompt, and closing it unsaved would
-    either discard the text or race a send that is about to go out."""
-    return f"""if {id_var} is not missing value and errMsg is not "{_NOT_SENT_MARKER}" then
+    either discard the text or race a send that is about to go out. It is also
+    left alone when saving a draft failed, since it then holds the only copy."""
+    return f"""if {id_var} is not missing value and errMsg is not "{_NOT_SENT_MARKER}" and not (errMsg starts with "{_SAVE_FAILED_PREFIX}") then
                 try
                     close (window id {id_var}) saving no
                 end try
@@ -929,14 +932,20 @@ def _own_window_capture_script(id_var: str, what: str) -> str:
             set newWindowIDs to {{}}
             repeat 50 times
                 set newWindowIDs to {{}}
+                -- Copy the ids into a list first: iterating the bare
+                -- `(id of every window)` reference makes Mail fail with
+                -- "Can't make item 1 of id of every window into type
+                -- specifier", which the try below would hide.
+                set currentWindowIDs to {{}}
                 try
-                    repeat with windowIDRef in (id of every window)
-                        set candidateWindowID to contents of windowIDRef
-                        if priorWindowIDs does not contain candidateWindowID then
-                            set end of newWindowIDs to candidateWindowID
-                        end if
-                    end repeat
+                    set currentWindowIDs to id of every window
                 end try
+                repeat with windowIDRef in currentWindowIDs
+                    set candidateWindowID to contents of windowIDRef
+                    if priorWindowIDs does not contain candidateWindowID then
+                        set end of newWindowIDs to candidateWindowID
+                    end if
+                end repeat
                 if (count of newWindowIDs) is greater than 0 then exit repeat
                 delay 0.1
             end repeat
@@ -1232,20 +1241,26 @@ def reply_to_email(
                 set draftSnapshotOK to true
             end try
         """
-        # Close the reply's own window (captured by id), never `window 1`:
-        # that is whichever Mail window is in front, which may be the user's
-        # (#157). Closing with `saving yes` is what writes the draft; `save`
-        # is only a fallback for when that window is already gone.
-        post_paste_action = """
+        # Save the reply explicitly, then close its own window (captured by
+        # id), never `window 1`: that is whichever Mail window is in front,
+        # which may be the user's (#157). `close ... saving yes` is not
+        # enough: on Mail 16 it leaves the window open behind a "Save this
+        # message as a draft?" prompt, so nothing is saved until the user
+        # answers it. After `save`, closing with `saving no` keeps the draft
+        # and raises no prompt.
+        post_paste_action = f"""
                 set savedReplySubject to subject of replyMessage
                 delay 0.5
                 try
-                    close window id replyWindowID saving yes
+                    save replyMessage
+                on error saveErr
+                    error "{_SAVE_FAILED_PREFIX}: " & saveErr & ". Its window was left open in Mail; save or close it there before retrying."
+                end try
+                delay 0.5
+                try
+                    close window id replyWindowID saving no
                 on error
-                    try
-                        save replyMessage
-                    end try
-                    set outputText to outputText & "Note: the reply's window could not be closed by id, so the reply was saved without closing it; check Mail for an open reply window." & return
+                    set outputText to outputText & "Note: the reply was saved, but its window could not be closed by id; check Mail for an open reply window." & return
                 end try
         """
         # New candidates are grouped by RFC Message-ID: Gmail can leave
@@ -1418,7 +1433,7 @@ tell application "Mail"
                 set outputText to "{_NO_FOCUS_MARKER}"
             else if errMsg is "{_NOT_SENT_MARKER}" then
                 set outputText to "{_NOT_SENT_MARKER}"
-            else if errMsg starts with "Could not identify the reply's own window" then
+            else if errMsg starts with "Could not identify the reply's own window" or errMsg starts with "{_SAVE_FAILED_PREFIX}" then
                 set outputText to "Error: " & errMsg
             else
                 set outputText to "Error: " & errMsg & return & "Please check that the account name is correct and the email exists."
