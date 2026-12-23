@@ -9,6 +9,7 @@ from email.message import EmailMessage
 from html import escape as html_escape
 from pathlib import Path
 from typing import Optional, List, Tuple
+from urllib.parse import quote
 
 from apple_mail_mcp.annotations import local_write, sends_mail
 from apple_mail_mcp import server
@@ -1316,6 +1317,228 @@ tell application "Mail"
             os.unlink(html_temp_path)
 
 
+# Mail 16 wraps any body assigned through AppleScript (`content` or
+# `html content`) in <blockquote type="cite">, so the user's own text shows up
+# coloured as a quotation and the text/plain part gets "> " prefixes. See
+# https://github.com/patrickfreyer/apple-mail-mcp/issues/88.
+_QUOTED_BODY_WARNING = (
+    "Warning: Mail 16 stores this body as quoted text (it shows coloured in "
+    "Apple Mail and with '> ' in plain-text clients)."
+)
+
+
+def _mailto_url(to, subject, body, cc=None, bcc=None):
+    """Build a percent-encoded ``mailto:`` URL (RFC 6068, CRLF line breaks)."""
+    body = (body or "").replace("\r\n", "\n").replace("\r", "\n")
+    fields = [
+        ("cc", ",".join(_split_addresses(cc))),
+        ("bcc", ",".join(_split_addresses(bcc))),
+        ("subject", subject or ""),
+        ("body", body.replace("\n", "\r\n")),
+    ]
+    query = "&".join(f"{key}={quote(val, safe='')}" for key, val in fields if val)
+    recipients = ",".join(quote(addr, safe="@") for addr in _split_addresses(to))
+    return f"mailto:{recipients}?{query}"
+
+
+def _open_mailto_compose(account, to, subject, body, cc, bcc, sender_override):
+    """Open a compose window whose body is NOT wrapped in a quote.
+
+    Mail's ``mailto`` command fills its native composer, which is the one
+    route that leaves the body unquoted without typing or using the clipboard.
+    It ignores the account, so the sender is then picked in the window's From
+    pop-up through Accessibility. That happens only when exactly one window
+    appeared, it is titled with the requested subject and no other window has
+    that title. Otherwise no sender is touched, the window stays open and the
+    result says the sender must be checked by hand.
+    """
+    script = f'''
+    tell application "Mail"
+        try
+            set acctAddrs to email addresses of account "{escape_applescript(account)}"
+        on error errMsg
+            return "ERROR|" & errMsg
+        end try
+        set wantedAddrs to acctAddrs
+        if "{escape_applescript(sender_override or "")}" is not "" then set wantedAddrs to {{"{escape_applescript(sender_override or "")}"}}
+        set allAddrs to {{}}
+        repeat with acct in (get accounts)
+            if enabled of acct then set allAddrs to allAddrs & (email addresses of acct)
+        end repeat
+        set idsBefore to {{}}
+        repeat with w in (get windows)
+            set end of idsBefore to (id of w)
+        end repeat
+        try
+            mailto "{_mailto_url(to, subject, body, cc, bcc)}"
+        on error errMsg
+            return "ERROR|" & errMsg
+        end try
+        set newNames to {{}}
+        repeat 50 times
+            set newNames to my namesOfNewWindows(idsBefore)
+            if (count of newNames) is greater than 0 then exit repeat
+            delay 0.1
+        end repeat
+        if (count of newNames) is 0 then return "NOWINDOW|"
+        activate
+        -- Look again once things settle: the user may have opened another
+        -- window at the same moment.
+        delay 0.5
+        set newNames to my namesOfNewWindows(idsBefore)
+        set allNames to name of windows
+    end tell
+    if (count of newNames) is 0 then return "NOWINDOW|"
+    -- Only go on when a single window appeared and it is titled with the
+    -- requested subject. An empty subject identifies nothing.
+    set wantedTitle to "{escape_applescript(subject or "")}"
+    if wantedTitle is "" or newNames does not contain wantedTitle then return "UNVERIFIED|"
+    if (count of newNames) is not 1 then return "SENDER|"
+    set newName to item 1 of newNames
+    -- Mail also lists windows that Accessibility may not see (other Spaces).
+    set sameTitle to 0
+    repeat with n in allNames
+        if (n as string) is newName then set sameTitle to sameTitle + 1
+    end repeat
+    if sameTitle is not 1 then return "SENDER|"
+    set currentFrom to ""
+    try
+        tell application "System Events" to tell process "Mail"
+            -- System Events has no Mail window ids, only titles. With two
+            -- windows of the same title, touching one could change the
+            -- sender of the user's other message, so touch neither.
+            if not my titleIsUnique(newName) then return "SENDER|"
+            set fromPopup to missing value
+            repeat with w in windows
+                if (name of w) is newName then
+                    repeat with p in pop up buttons of w
+                        if (value of attribute "AXIdentifier" of p) is "popup_from" then
+                            set fromPopup to contents of p
+                            exit repeat
+                        end if
+                    end repeat
+                end if
+                if fromPopup is not missing value then exit repeat
+            end repeat
+            if fromPopup is missing value then
+                -- With a single address there is nothing to choose from.
+                if (count of allAddrs) is 1 and wantedAddrs contains (item 1 of allAddrs) then return "OK|" & (item 1 of allAddrs)
+                return "SENDER|"
+            end if
+            set currentFrom to (value of fromPopup) as string
+            if not my titleIsUnique(newName) then return "SENDER|"
+            repeat with a in wantedAddrs
+                if currentFrom ends with (" " & a) or currentFrom is (a as string) then return "OK|" & a
+            end repeat
+            perform action "AXPress" of fromPopup
+            delay 0.5
+            -- A window with the same title may have appeared meanwhile, and
+            -- this menu could be its own: close it without choosing.
+            if not my titleIsUnique(newName) then
+                my closeOpenMenus(newName)
+                return "SENDER|"
+            end if
+            set picked to false
+            repeat with a in wantedAddrs
+                repeat with mi in menu items of menu 1 of fromPopup
+                    set itemName to (name of mi) as string
+                    if itemName ends with (" " & a) or itemName is (a as string) then
+                        perform action "AXPress" of mi
+                        set picked to true
+                        exit repeat
+                    end if
+                end repeat
+                if picked then exit repeat
+            end repeat
+            if not picked then
+                my closeOpenMenus(newName)
+                return "SENDER|" & currentFrom
+            end if
+            delay 0.5
+            set currentFrom to (value of fromPopup) as string
+            if not my titleIsUnique(newName) then return "SENDER|"
+            repeat with a in wantedAddrs
+                if currentFrom ends with (" " & a) or currentFrom is (a as string) then return "OK|" & a
+            end repeat
+        end tell
+    on error
+        -- An open menu blocks Mail, so never leave one behind.
+        my closeOpenMenus(newName)
+    end try
+    return "SENDER|" & currentFrom
+
+    on namesOfNewWindows(idsBefore)
+        set found to {{}}
+        tell application "Mail"
+            repeat with w in (get windows)
+                try
+                    if (id of w) is not in idsBefore then set end of found to (name of w)
+                on error
+                    -- Closing right now: count it as unknown, to stay safe.
+                    set end of found to ""
+                end try
+            end repeat
+        end tell
+        return found
+    end namesOfNewWindows
+
+    on titleIsUnique(wantedName)
+        set found to 0
+        tell application "System Events" to tell process "Mail"
+            repeat with w in windows
+                if (name of w) is wantedName then set found to found + 1
+            end repeat
+        end tell
+        return found is 1
+    end titleIsUnique
+
+    on closeOpenMenus(wantedName)
+        try
+            tell application "System Events" to tell process "Mail"
+                repeat with w in windows
+                    if (name of w) is wantedName then
+                        repeat with p in pop up buttons of w
+                            if (count of menus of p) is greater than 0 then perform action "AXCancel" of menu 1 of p
+                        end repeat
+                    end if
+                end repeat
+            end tell
+        end try
+    end closeOpenMenus
+    '''
+    status, _, detail = (run_applescript(script) or "").strip().partition("|")
+    if status == "ERROR":
+        return f"Error: {detail}\nPlease check that the account name is correct."
+    if status not in ("OK", "SENDER", "UNVERIFIED"):
+        return "Error: Mail did not open a compose window. Nothing was sent."
+
+    lines = ["OPENING EMAIL FOR REVIEW", ""]
+    wanted = sender_override or f"account {account}"
+    if status == "UNVERIFIED":
+        lines.append(
+            "⚠ Mail was asked to open the email, but its window could not be "
+            "identified. Check that it is open and that From shows "
+            f"{wanted} before sending."
+        )
+    else:
+        lines.append("✓ Email opened in Mail for review. Edit and send when ready.")
+    if status == "OK":
+        lines.append(f"From: {detail}")
+    elif status == "SENDER":
+        lines.append(
+            f"⚠ Could not set the sender to {wanted}"
+            + (f" (the window shows: {detail})" if detail else "")
+            + ". Choose it in the From menu before sending. (Setting it needs "
+            "the Accessibility permission and no other window with this title.)"
+        )
+    lines += [f"To: {to}", f"Subject: {subject}"]
+    if cc:
+        lines.append(f"CC: {cc}")
+    if bcc:
+        lines.append(f"BCC: {bcc}")
+    return "\n".join(lines)
+
+
 @mcp.tool(annotations=sends_mail("Compose Email"))
 @inject_preferences
 def compose_email(
@@ -1397,6 +1620,12 @@ def compose_email(
             attachment_info=attachment_info,
             mode=mode,
             sender_override=sender_override,
+        )
+
+    # --- Plain text left open for review: native composer, unquoted body ---
+    if mode == "open" and not attachments:
+        return _open_mailto_compose(
+            account, to, subject, body, cc, bcc, sender_override
         )
 
     # --- Plain-text path: existing AppleScript approach ---
@@ -1529,6 +1758,8 @@ def compose_email(
     '''
 
     result = run_applescript(script)
+    if body and not (result or "").startswith("Error"):
+        result = f"{result}\n{_QUOTED_BODY_WARNING}"
     return result
 
 
