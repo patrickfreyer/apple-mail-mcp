@@ -1559,13 +1559,47 @@ class ReplyWindowTargetingTests(unittest.TestCase):
                 self.assertNotEqual(raise_at, -1)
                 self.assertLess(script.index(self.CAPTURE), raise_at)
 
-    def test_draft_closes_the_reply_window_by_id_after_paste(self):
+    def test_draft_saves_explicitly_then_closes_the_reply_window_by_id(self):
+        # On Mail 16, `close ... saving yes` leaves the reply open behind a
+        # "Save this message as a draft?" prompt, so nothing is saved until
+        # the user answers. The draft must be saved with `save` after the
+        # paste, and the reply's own window closed with `saving no`.
         script = self._render(mode="draft")
-        close = script.index("close window id replyWindowID saving yes")
-        self.assertLess(script.index(self.PASTE), close)
-        # The `save` fallback runs only when that close fails.
-        on_error = script.index("on error", close)
-        self.assertLess(on_error, script.index("save replyMessage"))
+        save = script.index("save replyMessage")
+        close = script.index("close window id replyWindowID saving no")
+        self.assertLess(script.index(self.PASTE), save)
+        self.assertLess(save, close)
+        self.assertNotIn("saving yes", script)
+
+    def test_draft_save_is_not_hidden_in_an_error_branch(self):
+        # If `save` fails the call must report an error, not "saved as draft".
+        script = self._render(mode="draft")
+        save = script.index("save replyMessage")
+        close_try = script.rindex("try", 0, script.index("close window id replyWindowID"))
+        self.assertLess(save, close_try)
+
+    def test_window_capture_copies_the_ids_before_iterating(self):
+        # Iterating the bare `(id of every window)` reference makes Mail fail
+        # with "Can't make item 1 of id of every window into type specifier".
+        # The surrounding `try` hid that, so no new window was ever found and
+        # every reply stopped before the paste.
+        for mode in ("send", "draft", "open"):
+            with self.subTest(mode=mode):
+                script = self._render(mode=mode)
+                self.assertNotRegex(script, r"repeat with \w+ in \(id of every window\)")
+                copy = script.index("set currentWindowIDs to id of every window")
+                loop = script.index("repeat with windowIDRef in currentWindowIDs")
+                self.assertLess(script.index(self.REPLY), copy)
+                self.assertLess(copy, loop)
+                self.assertLess(loop, script.index(self.CAPTURE))
+
+    def test_draft_snapshot_finds_a_localized_drafts_mailbox(self):
+        # An Exchange account on a Spanish system has "Borradores", not
+        # "Drafts"; without a fallback the draft could not be verified.
+        script = self._render(mode="draft")
+        snapshot = script[: script.index("set priorDraftIDs to id of every message of draftMailbox")]
+        self.assertIn("__mailboxLookupName", snapshot)
+        self.assertIn('"Borradores"', snapshot)
 
     def test_unidentified_window_error_skips_the_account_name_hint(self):
         script = self._render(mode="send")
