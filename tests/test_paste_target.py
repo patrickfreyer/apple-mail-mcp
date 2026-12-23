@@ -69,14 +69,20 @@ class PasteTargetTests(unittest.TestCase):
             self.assertNotIn(step, check)
         self.assertIn("if not frontmost then return false", check)
         self.assertIn('is not "AXWebArea" then return false', check)
-        # The front window is read before and after looking at the focus.
-        self.assertLess(
-            check.index("if my ammcpFrontWindowID() is not ownWindowID"),
+        # The slow lookalike query goes first. The front window is read before
+        # and after looking at the focus, and the front app last of all.
+        front_window = "if my ammcpFrontWindowID() is not ownWindowID then return false"
+        self.assertEqual(check.count(front_window), 2)
+        order = [
+            check.index("my ammcpCountLookalikes(ownWindowID)"),
+            check.index(front_window),
             check.index("AXFocusedUIElement"),
-        )
-        self.assertLess(
-            check.index("AXFocusedUIElement"),
-            check.index("set frontWindowID to my ammcpFrontWindowID()"),
+            check.rindex(front_window),
+            check.index('set mailIsInFront to frontmost of process "Mail"'),
+        ]
+        self.assertEqual(order, sorted(order))
+        self.assertIn(
+            "return mailIsInFront\n    on error", check[order[-1]:]
         )
 
     def test_front_window_ignores_helper_windows(self):

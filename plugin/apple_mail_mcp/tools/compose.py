@@ -924,6 +924,7 @@ end ammcpFocusBody
 -- because two replies to the same message share the title.
 on ammcpBodyIsFocused(ownWindowID)
     try
+        if my ammcpCountLookalikes(ownWindowID) is not 1 then error "another message window has the same title and position."
         if my ammcpFrontWindowID() is not ownWindowID then return false
         tell application "Mail"
             set ownTitle to name of window id ownWindowID
@@ -939,9 +940,11 @@ on ammcpBodyIsFocused(ownWindowID)
             set {ownWidth, ownHeight} to size of focusedWindow
         end tell
         if {leftEdge, topEdge, leftEdge + ownWidth, topEdge + ownHeight} is not ownBounds then return false
-        if my ammcpCountLookalikes(ownWindowID) is not 1 then error "another message window has the same title and position."
-        set frontWindowID to my ammcpFrontWindowID()
-        return (frontWindowID is ownWindowID)
+        if my ammcpFrontWindowID() is not ownWindowID then return false
+        -- Mail keeps its window order when another app comes to the front, so
+        -- this goes last, after every slower query.
+        tell application "System Events" to set mailIsInFront to frontmost of process "Mail"
+        return mailIsInFront
     on error errMsg
         set ammcpLastFocusError to errMsg
         return false
