@@ -419,6 +419,19 @@ INBOX_NAMES = [
     "受信トレイ",             # Japanese
 ]
 
+# Localized names of the Drafts mailbox, tried in order when a tool asks for
+# "Drafts" (Exchange and non-English accounts don't use the English name).
+DRAFTS_NAMES = [
+    "Drafts",                 # English / IMAP
+    "Borradores",             # Spanish
+    "Brouillons",             # French
+    "Entwürfe",               # German
+    "Bozze",                  # Italian
+    "Rascunhos",              # Portuguese
+    "Concepten",              # Dutch
+    "下書き",                 # Japanese
+]
+
 
 def inbox_mailbox_script(
     var_name: str = "inboxMailbox", account_var: str = "anAccount"
@@ -522,7 +535,8 @@ def build_mailbox_ref(
 
     Handles:
     - Normal mailbox names (e.g. "Archive")
-    - INBOX / Inbox case variation
+    - INBOX / Inbox case variation and localized inbox names
+    - Localized names for "Drafts"
     - Nested mailbox paths using "/" separator (e.g. "Projects/2024")
 
     The resulting variable *var_name* will hold the resolved mailbox reference.
@@ -551,6 +565,23 @@ def build_mailbox_ref(
             end repeat
             if {var_name} is missing value then
                 error "Mailbox not found: {escaped} (no localized inbox match)"
+            end if'''
+
+    # Same for "Drafts": an Exchange account on a Spanish system calls it
+    # "Borradores", so a literal lookup fails there. The name as requested is
+    # tried first, so a folder spelled "DRAFTS" still resolves.
+    if mailbox.lower() == "drafts":
+        names = [mailbox] + [n for n in DRAFTS_NAMES if n != mailbox]
+        name_list = ", ".join(f'"{n}"' for n in names)
+        return f'''set {var_name} to missing value
+            repeat with __mailboxLookupName in {{{name_list}}}
+                try
+                    set {var_name} to mailbox (__mailboxLookupName as string) of {account_var}
+                    exit repeat
+                end try
+            end repeat
+            if {var_name} is missing value then
+                error "Mailbox not found: {escaped} (no localized drafts match)"
             end if'''
 
     return f'''try

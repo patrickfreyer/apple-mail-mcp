@@ -778,14 +778,20 @@ _REPLY_WINDOW_CAPTURE_SCRIPT = """
             set newWindowIDs to {}
             repeat 50 times
                 set newWindowIDs to {}
+                -- Copy the ids into a list first: iterating the bare
+                -- `(id of every window)` reference makes Mail fail with
+                -- "Can't make item 1 of id of every window into type
+                -- specifier", which the try below would hide.
+                set currentWindowIDs to {}
                 try
-                    repeat with windowIDRef in (id of every window)
-                        set candidateWindowID to contents of windowIDRef
-                        if priorWindowIDs does not contain candidateWindowID then
-                            set end of newWindowIDs to candidateWindowID
-                        end if
-                    end repeat
+                    set currentWindowIDs to id of every window
                 end try
+                repeat with windowIDRef in currentWindowIDs
+                    set candidateWindowID to contents of windowIDRef
+                    if priorWindowIDs does not contain candidateWindowID then
+                        set end of newWindowIDs to candidateWindowID
+                    end if
+                end repeat
                 if (count of newWindowIDs) is greater than 0 then exit repeat
                 delay 0.1
             end repeat
@@ -1049,20 +1055,26 @@ def reply_to_email(
                 set draftSnapshotOK to true
             end try
         """
-        # Close the reply's own window (captured by id), never `window 1`:
-        # that is whichever Mail window is in front, which may be the user's
-        # (#157). Closing with `saving yes` is what writes the draft; `save`
-        # is only a fallback for when that window is already gone.
+        # Save the reply explicitly, then close its own window (captured by
+        # id), never `window 1`: that is whichever Mail window is in front,
+        # which may be the user's (#157). `close ... saving yes` is not
+        # enough: on Mail 16 it leaves the window open behind a "Save this
+        # message as a draft?" prompt, so nothing is saved until the user
+        # answers it. After `save`, closing with `saving no` keeps the draft
+        # and raises no prompt.
         post_paste_action = """
                 set savedReplySubject to subject of replyMessage
                 delay 0.5
                 try
-                    close window id replyWindowID saving yes
+                    save replyMessage
+                on error saveErr
+                    error "Could not save the reply as a draft: " & saveErr & ". Its window was left open in Mail; save or close it there before retrying."
+                end try
+                delay 0.5
+                try
+                    close window id replyWindowID saving no
                 on error
-                    try
-                        save replyMessage
-                    end try
-                    set outputText to outputText & "Note: the reply's window could not be closed by id, so the reply was saved without closing it; check Mail for an open reply window." & return
+                    set outputText to outputText & "Note: the reply was saved, but its window could not be closed by id; check Mail for an open reply window." & return
                 end try
         """
         # New candidates are grouped by RFC Message-ID: Gmail can leave
@@ -1251,7 +1263,7 @@ tell application "Mail"
                 {cleanup_script}
                 {html_cleanup_script}
             end try
-            if errMsg starts with "Could not identify the reply's own window" then
+            if errMsg starts with "Could not identify the reply's own window" or errMsg starts with "Could not save the reply as a draft" then
                 set outputText to "Error: " & errMsg
             else
                 set outputText to "Error: " & errMsg & return & "Please check that the account name is correct and the email exists."

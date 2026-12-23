@@ -1559,19 +1559,67 @@ class ReplyWindowTargetingTests(unittest.TestCase):
                 self.assertNotEqual(raise_at, -1)
                 self.assertLess(script.index(self.CAPTURE), raise_at)
 
-    def test_draft_closes_the_reply_window_by_id_after_paste(self):
+    def test_draft_saves_explicitly_then_closes_the_reply_window_by_id(self):
+        # On Mail 16, `close ... saving yes` leaves the reply open behind a
+        # "Save this message as a draft?" prompt, so nothing is saved until
+        # the user answers. The draft must be saved with `save` after the
+        # paste, and the reply's own window closed with `saving no`.
         script = self._render(mode="draft")
-        close = script.index("close window id replyWindowID saving yes")
-        self.assertLess(script.index(self.PASTE), close)
-        # The `save` fallback runs only when that close fails.
-        on_error = script.index("on error", close)
-        self.assertLess(on_error, script.index("save replyMessage"))
+        save = script.index("save replyMessage")
+        close = script.index("close window id replyWindowID saving no")
+        self.assertLess(script.index(self.PASTE), save)
+        self.assertLess(save, close)
+        self.assertNotIn("saving yes", script)
+
+    def test_failed_draft_save_stops_before_closing_the_window(self):
+        # Swallowing a failed `save` and then closing with `saving no` would
+        # discard the reply and still print "saved as draft". The handler must
+        # re-raise, ahead of the close.
+        script = self._render(mode="draft")
+        save = script.index("save replyMessage")
+        handler = script.index("on error saveErr", save)
+        reraise = script.index('error "Could not save the reply as a draft: "', handler)
+        end_try = script.index("end try", save)
+        close = script.index("close window id replyWindowID")
+        self.assertLess(handler, reraise)
+        self.assertLess(reraise, end_try)
+        self.assertLess(end_try, close)
+        # The save itself must not sit in a second, outer `try`: the only
+        # `try` opened between the paste and the save is its own.
+        between = script[script.rindex(self.PASTE, 0, save):save]
+        self.assertTrue(between.rstrip().endswith("try"))
+        self.assertIn("delay 0.5\n                try\n", script[:save][-60:])
+        # ...and the user isn't told to check the account name instead.
+        self.assertIn('errMsg starts with "Could not save the reply as a draft"', script)
+
+    def test_window_capture_copies_the_ids_before_iterating(self):
+        # Iterating the bare `(id of every window)` reference makes Mail fail
+        # with "Can't make item 1 of id of every window into type specifier".
+        # The surrounding `try` hid that, so no new window was ever found and
+        # every reply stopped before the paste.
+        for mode in ("send", "draft", "open"):
+            with self.subTest(mode=mode):
+                script = self._render(mode=mode)
+                self.assertNotRegex(script, r"repeat with \w+ in \(id of every window\)")
+                copy = script.index("set currentWindowIDs to id of every window")
+                loop = script.index("repeat with windowIDRef in currentWindowIDs")
+                self.assertLess(script.index(self.REPLY), copy)
+                self.assertLess(copy, loop)
+                self.assertLess(loop, script.index(self.CAPTURE))
+
+    def test_draft_snapshot_finds_a_localized_drafts_mailbox(self):
+        # An Exchange account on a Spanish system has "Borradores", not
+        # "Drafts"; without a fallback the draft could not be verified.
+        script = self._render(mode="draft")
+        snapshot = script[: script.index("set priorDraftIDs to id of every message of draftMailbox")]
+        self.assertIn("__mailboxLookupName", snapshot)
+        self.assertIn('"Borradores"', snapshot)
 
     def test_unidentified_window_error_skips_the_account_name_hint(self):
         script = self._render(mode="send")
         handler = script[script.index("on error errMsg"):]
         self.assertLess(
-            handler.index('if errMsg starts with "Could not identify the reply\'s own window" then'),
+            handler.index('if errMsg starts with "Could not identify the reply\'s own window"'),
             handler.index("Please check that the account name is correct"),
         )
 
