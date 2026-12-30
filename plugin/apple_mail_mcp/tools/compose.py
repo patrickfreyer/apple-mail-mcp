@@ -9,6 +9,7 @@ from email.message import EmailMessage
 from html import escape as html_escape
 from pathlib import Path
 from typing import Optional, List, Tuple
+from urllib.parse import quote
 
 from apple_mail_mcp.annotations import local_write, sends_mail
 from apple_mail_mcp import server
@@ -40,44 +41,13 @@ _COMPOSE_FONT_STYLE = (
     "sans-serif; font-size: 13px;"
 )
 
-# Returned by the reply/forward scripts instead of a confirmation when the
-# compose window never got keyboard focus or never appeared. At that point
-# nothing was pasted or sent, and the window the script opened is closed
-# unsaved. Callers turn these into an error rather than guessing.
-_NO_FOCUS_MARKER = "AMMCP_NO_FOCUS"
 # Returned when `send` was issued but the compose window is still open
 # afterwards. A sent message closes its window, so an open one means the send
 # is not confirmed (e.g. the pasted text ended up in a recipient field, or
 # Mail is showing a prompt). The window is left open for the user.
 _NOT_SENT_MARKER = "AMMCP_NOT_SENT"
 _SAVE_FAILED_PREFIX = "Could not save the reply as a draft"
-
-
-def _await_window_focus_script(id_var):
-    """AppleScript (inside `tell application "Mail"`) that waits until Mail is
-    frontmost AND its front window is the one stored in `id_var`, raising
-    `_NO_FOCUS_MARKER` otherwise. The paste is a blind Cmd+V, so it must only
-    fire when the keystroke is guaranteed to land in this window. `window 1`
-    is only read here (its id is compared); nothing ever acts on it (#157)."""
-    return f"""set hasFocus to false
-            set focusWaited to 0
-            repeat until hasFocus or (focusWaited is greater than or equal to 40)
-                tell application "System Events"
-                    try
-                        set frontmost of process "Mail" to true
-                    end try
-                    set mailInFront to (frontmost of process "Mail")
-                end tell
-                try
-                    if (id of window 1) is not {id_var} then set index of window id {id_var} to 1
-                    set hasFocus to mailInFront and ((id of window 1) is {id_var})
-                end try
-                if not hasFocus then
-                    delay 0.1
-                    set focusWaited to focusWaited + 1
-                end if
-            end repeat
-            if not hasFocus then error "{_NO_FOCUS_MARKER}" """
+_NO_BODY_FOCUS_PREFIX = "Could not place the cursor"
 
 
 def _await_send_completed_script(id_var):
@@ -116,7 +86,7 @@ def _close_own_window_script(id_var):
 
 
 def _compose_window_failure(output_text, action):
-    """Map a no-focus / not-sent marker from a reply or forward script to an
+    """Map a not-sent marker from a reply or forward script to an
     error message, or return None when the output is a normal result.
 
     The marker must be the whole output. A normal result quotes the original
@@ -124,14 +94,6 @@ def _compose_window_failure(output_text, action):
     subject containing a marker turn a completed send into an "error" and
     invite a second send."""
     output_text = (output_text or "").strip()
-    if output_text == _NO_FOCUS_MARKER:
-        return (
-            f"Error: Mail could not be brought to the front, so the {action} "
-            "text could not be inserted. Nothing was sent. The unfinished "
-            f"{action} window was closed without saving; if Mail had already "
-            "autosaved it, an empty draft may remain in Drafts. Unlock the "
-            "screen and retry."
-        )
     if output_text == _NOT_SENT_MARKER:
         return (
             f"Error: could not confirm that Mail sent the {action}: its window "
@@ -505,7 +467,7 @@ def _send_html_email(
     """Send an HTML-formatted email via NSPasteboard clipboard injection.
 
     Uses AppleScriptObjC to place HTML on the clipboard with the proper
-    pasteboard type, creates a compose window, tabs into the body, and
+    pasteboard type, creates a compose window, moves the cursor to the body, and
     pastes.  Then sends, saves as draft, or leaves open for review.
     """
     safe_account = escape_applescript(account)
@@ -533,7 +495,7 @@ def _send_html_email(
     # Mode-specific behaviour after paste
     if mode == "send":
         post_paste_script = """
-            -- Send via keyboard shortcut
+            -- Send via keyboard shortcut, which acts on the front window
             keystroke "d" using {command down, shift down}
         """
         success_text = "Email sent successfully (HTML)"
@@ -577,6 +539,15 @@ def _send_html_email(
     else:
         attachments_block = "-- (no attachments)"
 
+    final_focus_check = ""
+    if mode in ("send", "draft"):
+        final_focus_check = (
+            'if not my ammcpFocusBody(messageWindowID) then error "The message was '
+            "written but its window did not stay in front, so it was not sent or "
+            'saved. It is open in Mail; review it there." '
+            "& my ammcpFocusErrorDetail()"
+        )
+
     script = f'''
 use framework "Foundation"
 use framework "AppKit"
@@ -588,10 +559,22 @@ use scripting additions
 -- once rendered, once as literal tags; the RTF conversion fixes that.
 {_html_to_pasteboard_script(html_temp_path)}
 
+-- Any failure below still reaches the clipboard restore in step 6.
+set failure to missing value
+try
+
+-- Starting Mail opens its own window, which must not be mistaken for ours.
+if application "Mail" is not running then
+    tell application "Mail" to activate
+    delay 3
+end if
+
 -- Step 2: Create compose window (empty body so signature doesn't interfere).
 -- Attachments are deliberately NOT added here — see Step 4b for why.
 tell application "Mail"
+    {_REPLY_WINDOW_SNAPSHOT_SCRIPT}
     set newMsg to make new outgoing message with properties {{subject:"{escaped_subject}", content:"", visible:true}}
+    {_own_window_capture_script("messageWindowID", "message")}
     {sender_script}
     tell newMsg
         {to_lines}
@@ -604,7 +587,7 @@ end tell
 -- Step 3: Wait for compose window to render
 delay 2.5
 
--- Step 4a: Tab from header fields into body, then paste HTML.
+-- Step 4a: Put the cursor in the body, then paste HTML.
 -- The Cmd+A here selects the entire body (which is why we can't have the
 -- attachment placed yet — it would be selected and replaced by the paste).
 tell application "System Events"
@@ -620,18 +603,13 @@ tell application "System Events"
         set focusWaited to focusWaited + 1
     end repeat
     delay 0.5
+    {_require_body_focus_script("messageWindowID", "message")}
+    -- Select all in body and paste HTML
+    tell process "Mail" to keystroke "a" using command down
+    delay 0.2
+    -- Check again without touching the selection: the focus may have moved.
+    {_require_body_focus_script("messageWindowID", "message", "ammcpBodyIsFocused")}
     tell process "Mail"
-        -- Tab through: To -> Cc -> Bcc -> Subject -> Body
-        -- 7 tabs covers all combinations of visible/hidden CC/BCC fields
-        repeat 7 times
-            key code 48
-            delay 0.1
-        end repeat
-        delay 0.3
-
-        -- Select all in body and paste HTML
-        keystroke "a" using command down
-        delay 0.2
         keystroke "v" using command down
         delay 0.5
     end tell
@@ -641,11 +619,16 @@ end tell
 {attachments_block}
 
 -- Step 4c: Final action (send / save draft / leave open)
+{final_focus_check}
 tell application "System Events"
     tell process "Mail"
         {post_paste_script}
     end tell
 end tell
+
+on error errMsg
+    set failure to errMsg
+end try
 
 -- Step 5: Clean up temp file
 do shell script "rm -f '{html_temp_path}'"
@@ -656,8 +639,9 @@ if oldClip is not missing value then
     pb's setString:oldClip forType:(current application's NSPasteboardTypeString)
 end if
 
+if failure is not missing value then error failure
 return "{success_text}"
-'''
+{_FOCUS_BODY_HANDLERS}'''
 
     try:
         with mail_automation_lock():
@@ -665,7 +649,7 @@ return "{success_text}"
                 ["osascript", "-"],
                 input=script.encode("utf-8"),
                 capture_output=True,
-                timeout=30,
+                timeout=45,
             )
         if result.returncode != 0:
             stderr = result.stderr.decode("utf-8", errors="replace").strip()
@@ -897,7 +881,14 @@ def _own_window_capture_script(id_var: str, what: str) -> str:
                 repeat with windowIDRef in currentWindowIDs
                     set candidateWindowID to contents of windowIDRef
                     if priorWindowIDs does not contain candidateWindowID then
-                        set end of newWindowIDs to candidateWindowID
+                        -- In full screen, Mail shows the new message in a split
+                        -- view and also lists its two dividers as windows. They
+                        -- can't be closed, unlike any message window.
+                        set isRealWindow to true
+                        try
+                            set isRealWindow to closeable of window id candidateWindowID
+                        end try
+                        if isRealWindow then set end of newWindowIDs to candidateWindowID
                     end if
                 end repeat
                 if (count of newWindowIDs) is greater than 0 then exit repeat
@@ -911,6 +902,149 @@ def _own_window_capture_script(id_var: str, what: str) -> str:
 
 
 _REPLY_WINDOW_CAPTURE_SCRIPT = _own_window_capture_script("replyWindowID", "reply")
+
+# Reply, forward and HTML compose paste with a blind Cmd+V, which lands wherever
+# the cursor is. Mail 16 puts it in the To field of a new forward (the note then
+# replaces the recipient), and another window or app can come to the front at any
+# moment. Right before each paste, these handlers move the cursor to the message
+# body (the window's only web area) and confirm that it is there, in the window
+# this script opened and with Mail in front.
+_FOCUS_BODY_HANDLERS = """
+on ammcpFindBody(parentElement, depth)
+    if depth > 6 then return missing value
+    tell application "System Events"
+        repeat with child in UI elements of parentElement
+            try
+                set childRole to role of child
+                if childRole is "AXWebArea" then return contents of child
+                if childRole is in {"AXGroup", "AXScrollArea", "AXSplitGroup"} then
+                    set found to my ammcpFindBody(contents of child, depth + 1)
+                    if found is not missing value then return found
+                end if
+            end try
+        end repeat
+    end tell
+    return missing value
+end ammcpFindBody
+
+property ammcpLastFocusError : ""
+
+-- Mail also lists helper windows (split view dividers, the pop-up over a
+-- selection), sometimes first. Unlike message windows, they can't be closed.
+on ammcpFrontWindowID()
+    tell application "Mail"
+        repeat with w in (get windows)
+            if closeable of w then return id of w
+        end repeat
+    end tell
+    return missing value
+end ammcpFrontWindowID
+
+on ammcpCountLookalikes(ownWindowID)
+    tell application "Mail"
+        set ownTitle to name of window id ownWindowID
+        set ownBounds to bounds of window id ownWindowID
+        set lookalikes to 0
+        repeat with w in (get windows)
+            set otherTitle to name of w
+            set otherBounds to bounds of w
+            if otherTitle is ownTitle and otherBounds is ownBounds then set lookalikes to lookalikes + 1
+        end repeat
+    end tell
+    return lookalikes
+end ammcpCountLookalikes
+
+on ammcpFocusBody(ownWindowID)
+    repeat 10 times
+        set ammcpLastFocusError to ""
+        try
+            tell application "Mail" to activate
+            if my ammcpFrontWindowID() is not ownWindowID then
+                tell application "Mail" to set index of window id ownWindowID to 1
+            end if
+            -- Mail can open two replies to one message exactly on top of each
+            -- other. Shift ours a little so that its frame identifies it.
+            if my ammcpCountLookalikes(ownWindowID) is greater than 1 then
+                tell application "Mail"
+                    set {leftEdge, topEdge, rightEdge, bottomEdge} to bounds of window id ownWindowID
+                    set bounds of window id ownWindowID to {leftEdge + 24, topEdge + 24, rightEdge, bottomEdge}
+                end tell
+            end if
+            delay 0.2
+            tell application "System Events" to tell process "Mail"
+                set messageBody to my ammcpFindBody(window 1, 0)
+                if messageBody is not missing value then set focused of messageBody to true
+            end tell
+            delay 0.2
+            if my ammcpBodyIsFocused(ownWindowID) then return true
+        on error errMsg
+            set ammcpLastFocusError to errMsg
+        end try
+    end repeat
+    return false
+end ammcpFocusBody
+
+-- Changes nothing, so it can also run between Cmd+A and Cmd+V. Accessibility
+-- has no Mail window ids: the focused window is matched by title and frame,
+-- because two replies to the same message share the title.
+on ammcpBodyIsFocused(ownWindowID)
+    try
+        if my ammcpCountLookalikes(ownWindowID) is not 1 then error "another message window has the same title and position."
+        if my ammcpFrontWindowID() is not ownWindowID then return false
+        tell application "Mail"
+            set ownTitle to name of window id ownWindowID
+            set ownBounds to bounds of window id ownWindowID
+        end tell
+        tell application "System Events" to tell process "Mail"
+            if not frontmost then return false
+            set focusedElement to value of attribute "AXFocusedUIElement"
+            if (role of focusedElement) is not "AXWebArea" then return false
+            set focusedWindow to value of attribute "AXWindow" of focusedElement
+            if (name of focusedWindow) is not ownTitle then return false
+            set {leftEdge, topEdge} to position of focusedWindow
+            set {ownWidth, ownHeight} to size of focusedWindow
+        end tell
+        if {leftEdge, topEdge, leftEdge + ownWidth, topEdge + ownHeight} is not ownBounds then return false
+        if my ammcpFrontWindowID() is not ownWindowID then return false
+        -- Mail keeps its window order when another app comes to the front, so
+        -- this goes last, after every slower query.
+        tell application "System Events" to set mailIsInFront to frontmost of process "Mail"
+        return mailIsInFront
+    on error errMsg
+        set ammcpLastFocusError to errMsg
+        return false
+    end try
+end ammcpBodyIsFocused
+
+on ammcpFocusErrorDetail()
+    if ammcpLastFocusError is "" then return ""
+    return " Last error: " & ammcpLastFocusError & " (If it is about assistive access, grant the Accessibility permission in System Settings.)"
+end ammcpFocusErrorDetail
+"""
+
+
+def _require_body_focus_script(
+    id_var: str,
+    what: str,
+    handler: str = "ammcpFocusBody",
+    window_closed: bool = False,
+) -> str:
+    """AppleScript that raises unless the cursor is in the body of `id_var`.
+
+    `window_closed` says that the caller's error handler discards the window
+    (`_close_own_window_script`), so that the message matches what happens."""
+    if window_closed:
+        aftermath = (
+            f"The unfinished {what} window was closed without saving; if Mail had "
+            "already autosaved it, an incomplete draft may remain in Drafts."
+        )
+    else:
+        aftermath = f"The {what} may be left open in Mail; review or close it there."
+    return (
+        f'if not my {handler}({id_var}) then error "{_NO_BODY_FOCUS_PREFIX} '
+        f"in the {what}'s body, so nothing was pasted or sent. {aftermath}\" "
+        "& my ammcpFocusErrorDetail()"
+    )
 
 
 def _verify_saved_reply_body(
@@ -1318,18 +1452,32 @@ tell application "Mail"
             -- scriptable `content` property, so reading it always returns the pre-paste
             -- value (verified empirically — it reports 0 chars even after a successful
             -- paste). A content-read-back guard would therefore false-fail every send.
-            -- Instead we make the paste deterministic: poll until Mail is frontmost
-            -- AND its front window is THIS reply (re-asserting focus each iteration).
-            -- If that never happens, raise instead of pasting: the handler below
+            -- Instead we make the paste deterministic: bring this reply to the front,
+            -- move the cursor to its body and confirm both right before pasting.
+            -- If that never succeeds, raise instead of pasting: the handler below
             -- closes the reply unsaved and nothing is sent.
             set visible of replyMessage to true
             activate
 
-            {_await_window_focus_script("replyWindowID")}
-
-            -- settle delay so the compose window's body holds keyboard focus
-            delay 0.8
             tell application "System Events"
+                set focusWaited to 0
+                repeat until (frontmost of process "Mail") or (focusWaited is greater than or equal to 40)
+                    try
+                        set frontmost of process "Mail" to true
+                    end try
+                    delay 0.1
+                    set focusWaited to focusWaited + 1
+                end repeat
+                -- Raise the reply's own window again, in case another Mail
+                -- window came to the front while waiting for focus (#157).
+                tell application "Mail"
+                    try
+                        set index of window id replyWindowID to 1
+                    end try
+                end tell
+                -- settle delay so the compose window's body holds keyboard focus
+                delay 0.8
+                {_require_body_focus_script("replyWindowID", "reply", window_closed=True)}
                 tell process "Mail"
                     keystroke "v" using command down
                 end tell
@@ -1376,11 +1524,9 @@ tell application "Mail"
             end try
             -- Discard a half-built reply, but only the window this script opened.
             {_close_own_window_script("replyWindowID")}
-            if errMsg is "{_NO_FOCUS_MARKER}" then
-                set outputText to "{_NO_FOCUS_MARKER}"
-            else if errMsg is "{_NOT_SENT_MARKER}" then
+            if errMsg is "{_NOT_SENT_MARKER}" then
                 set outputText to "{_NOT_SENT_MARKER}"
-            else if errMsg starts with "Could not identify the reply's own window" or errMsg starts with "{_SAVE_FAILED_PREFIX}" then
+            else if errMsg starts with "Could not identify the reply's own window" or errMsg starts with "{_SAVE_FAILED_PREFIX}" or errMsg starts with "{_NO_BODY_FOCUS_PREFIX}" then
                 set outputText to "Error: " & errMsg
             else
                 set outputText to "Error: " & errMsg & return & "Please check that the account name is correct and the email exists."
@@ -1399,6 +1545,7 @@ tell application "Mail"
 
     return outputText
     """
+    script += _FOCUS_BODY_HANDLERS
 
     try:
         # Use osascript directly for AppleScriptObjC (use framework) support
@@ -1455,6 +1602,243 @@ tell application "Mail"
             os.unlink(html_temp_path)
 
 
+# Mail 16 wraps any body assigned through AppleScript (`content` or
+# `html content`) in <blockquote type="cite">, so the user's own text shows up
+# coloured as a quotation and the text/plain part gets "> " prefixes. See
+# https://github.com/patrickfreyer/apple-mail-mcp/issues/88.
+_QUOTED_BODY_WARNING = (
+    "Warning: Mail 16 stores this body as quoted text (it shows coloured in "
+    "Apple Mail and with '> ' in plain-text clients). The result above still "
+    "stands; do not retry because of this."
+)
+
+
+def _mailto_url(to, subject, body, cc=None, bcc=None):
+    """Build a percent-encoded ``mailto:`` URL (RFC 6068, CRLF line breaks)."""
+    body = (body or "").replace("\r\n", "\n").replace("\r", "\n")
+    fields = [
+        ("cc", ",".join(_split_addresses(cc))),
+        ("bcc", ",".join(_split_addresses(bcc))),
+        ("subject", subject or ""),
+        ("body", body.replace("\n", "\r\n")),
+    ]
+    query = "&".join(f"{key}={quote(val, safe='')}" for key, val in fields if val)
+    recipients = ",".join(quote(addr, safe="@") for addr in _split_addresses(to))
+    return f"mailto:{recipients}?{query}"
+
+
+def _open_mailto_compose(account, to, subject, body, cc, bcc, sender_override):
+    """Open a compose window whose body is NOT wrapped in a quote.
+
+    Mail's ``mailto`` command fills its native composer, which is the one
+    route that leaves the body unquoted without typing or using the clipboard.
+    It ignores the account, so the sender is then picked in the window's From
+    pop-up through Accessibility. That happens only when exactly one window
+    appeared, it is titled with the requested subject and no other window has
+    that title. Otherwise no sender is touched, the window stays open and the
+    result says the sender must be checked by hand.
+    """
+    script = f'''
+    tell application "Mail"
+        try
+            set acctAddrs to email addresses of account "{escape_applescript(account)}"
+        on error errMsg
+            return "ERROR|" & errMsg
+        end try
+        set wantedAddrs to acctAddrs
+        if "{escape_applescript(sender_override or "")}" is not "" then set wantedAddrs to {{"{escape_applescript(sender_override or "")}"}}
+        set allAddrs to {{}}
+        repeat with acct in (get accounts)
+            if enabled of acct then set allAddrs to allAddrs & (email addresses of acct)
+        end repeat
+        set idsBefore to {{}}
+        repeat with w in (get windows)
+            set end of idsBefore to (id of w)
+        end repeat
+        try
+            mailto "{_mailto_url(to, subject, body, cc, bcc)}"
+        on error errMsg
+            return "ERROR|" & errMsg
+        end try
+        set newNames to {{}}
+        repeat 50 times
+            set newNames to my namesOfNewWindows(idsBefore)
+            if (count of newNames) is greater than 0 then exit repeat
+            delay 0.1
+        end repeat
+        if (count of newNames) is 0 then return "NOWINDOW|"
+        activate
+        -- Look again once things settle: the user may have opened another
+        -- window at the same moment.
+        delay 0.5
+        set newNames to my namesOfNewWindows(idsBefore)
+        set allNames to name of windows
+    end tell
+    if (count of newNames) is 0 then return "NOWINDOW|"
+    -- Only go on when a single window appeared and it is titled with the
+    -- requested subject. An empty subject identifies nothing.
+    set wantedTitle to "{escape_applescript(subject or "")}"
+    if wantedTitle is "" or newNames does not contain wantedTitle then return "UNVERIFIED|"
+    if (count of newNames) is not 1 then return "SENDER|"
+    set newName to item 1 of newNames
+    -- Mail also lists windows that Accessibility may not see (other Spaces).
+    set sameTitle to 0
+    repeat with n in allNames
+        if (n as string) is newName then set sameTitle to sameTitle + 1
+    end repeat
+    if sameTitle is not 1 then return "SENDER|"
+    set currentFrom to ""
+    try
+        tell application "System Events" to tell process "Mail"
+            -- System Events has no Mail window ids, only titles. With two
+            -- windows of the same title, touching one could change the
+            -- sender of the user's other message, so touch neither.
+            if not my titleIsUnique(newName) then return "SENDER|"
+            set fromPopup to missing value
+            repeat with w in windows
+                if (name of w) is newName then
+                    repeat with p in pop up buttons of w
+                        if (value of attribute "AXIdentifier" of p) is "popup_from" then
+                            set fromPopup to contents of p
+                            exit repeat
+                        end if
+                    end repeat
+                end if
+                if fromPopup is not missing value then exit repeat
+            end repeat
+            if fromPopup is missing value then
+                -- With a single address there is nothing to choose from.
+                if (count of allAddrs) is 1 and wantedAddrs contains (item 1 of allAddrs) then return "OK|" & (item 1 of allAddrs)
+                return "SENDER|"
+            end if
+            set currentFrom to (value of fromPopup) as string
+            if not my titleIsUnique(newName) then return "SENDER|"
+            repeat with a in wantedAddrs
+                if currentFrom ends with (" " & a) or currentFrom is (a as string) then return "OK|" & a
+            end repeat
+            perform action "AXPress" of fromPopup
+            delay 0.5
+            -- A window with the same title may have appeared meanwhile, and
+            -- this menu could be its own: close it without choosing.
+            if not my titleIsUnique(newName) then
+                my closeOpenMenus(newName)
+                return "SENDER|"
+            end if
+            set picked to false
+            repeat with a in wantedAddrs
+                repeat with mi in menu items of menu 1 of fromPopup
+                    set itemName to (name of mi) as string
+                    if itemName ends with (" " & a) or itemName is (a as string) then
+                        perform action "AXPress" of mi
+                        set picked to true
+                        exit repeat
+                    end if
+                end repeat
+                if picked then exit repeat
+            end repeat
+            if not picked then
+                my closeOpenMenus(newName)
+                return "SENDER|" & currentFrom
+            end if
+            delay 0.5
+            set currentFrom to (value of fromPopup) as string
+            if not my titleIsUnique(newName) then return "SENDER|"
+            repeat with a in wantedAddrs
+                if currentFrom ends with (" " & a) or currentFrom is (a as string) then return "OK|" & a
+            end repeat
+        end tell
+    on error
+        -- An open menu blocks Mail, so never leave one behind.
+        my closeOpenMenus(newName)
+    end try
+    return "SENDER|" & currentFrom
+
+    on namesOfNewWindows(idsBefore)
+        set found to {{}}
+        tell application "Mail"
+            repeat with w in (get windows)
+                try
+                    -- Full-screen split view dividers can't be closed: skip them.
+                    if (id of w) is not in idsBefore and (closeable of w) then set end of found to (name of w)
+                on error
+                    -- Closing right now: count it as unknown, to stay safe.
+                    set end of found to ""
+                end try
+            end repeat
+        end tell
+        return found
+    end namesOfNewWindows
+
+    on titleIsUnique(wantedName)
+        set found to 0
+        tell application "System Events" to tell process "Mail"
+            repeat with w in windows
+                if (name of w) is wantedName then set found to found + 1
+            end repeat
+        end tell
+        return found is 1
+    end titleIsUnique
+
+    on closeOpenMenus(wantedName)
+        try
+            tell application "System Events" to tell process "Mail"
+                repeat with w in windows
+                    if (name of w) is wantedName then
+                        repeat with p in pop up buttons of w
+                            if (count of menus of p) is greater than 0 then perform action "AXCancel" of menu 1 of p
+                        end repeat
+                    end if
+                end repeat
+            end tell
+        end try
+    end closeOpenMenus
+    '''
+    try:
+        reply = run_applescript(script)
+    except Exception as exc:
+        # The lock's own TimeoutError means the script never started.
+        if isinstance(exc, TimeoutError) or "timed out" not in str(exc):
+            raise
+        return (
+            "Error: Mail did not answer in time. The email may already be open "
+            "in Mail, so check there before retrying. Nothing was sent."
+        )
+    status, _, detail = (reply or "").strip().partition("|")
+    if status == "ERROR":
+        return f"Error: {detail}\nPlease check that the account name is correct."
+    if status not in ("OK", "SENDER", "UNVERIFIED"):
+        return (
+            "Error: no new compose window was detected. It may still open, so "
+            "check Mail before retrying. Nothing was sent."
+        )
+
+    lines = ["OPENING EMAIL FOR REVIEW", ""]
+    wanted = sender_override or f"account {account}"
+    if status == "UNVERIFIED":
+        lines.append(
+            "⚠ Mail was asked to open the email, but its window could not be "
+            "identified. Check that it is open and that From shows "
+            f"{wanted} before sending."
+        )
+    else:
+        lines.append("✓ Email opened in Mail for review. Edit and send when ready.")
+    if status == "OK":
+        lines.append(f"From: {detail}")
+    elif status == "SENDER":
+        lines.append(
+            f"⚠ Could not set the sender to {wanted}"
+            + (f" (the window shows: {detail})" if detail else "")
+            + ". Choose it in the From menu before sending. (Setting it needs "
+            "the Accessibility permission and no other window with this title.)"
+        )
+    lines += [f"To: {to}", f"Subject: {subject}"]
+    if cc:
+        lines.append(f"CC: {cc}")
+    if bcc:
+        lines.append(f"BCC: {bcc}")
+    return "\n".join(lines)
+
+
 @mcp.tool(annotations=sends_mail("Compose Email"))
 @inject_preferences
 def compose_email(
@@ -1480,7 +1864,7 @@ def compose_email(
         cc: Optional CC recipients, comma-separated for multiple
         bcc: Optional BCC recipients, comma-separated for multiple
         attachments: Optional file paths to attach, comma-separated for multiple (e.g., "/path/to/file1.png,/path/to/file2.pdf")
-        mode: Delivery mode — "send" (send immediately, default), "draft" (save to Drafts without opening a window; the result gives the draft's id for manage_drafts), or "open" (open compose window for review before sending). With body_html, "draft" still uses a compose window, because the HTML body is pasted in.
+        mode: Delivery mode — "send" (send immediately, default), "draft" (save to Drafts without opening a window; the result gives the draft's id for manage_drafts), or "open" (open compose window for review before sending; for plain text without attachments, choosing the sender needs the Accessibility permission, otherwise the result asks to check From). With body_html, "draft" still uses a compose window, because the HTML body is pasted in.
         body_html: Optional HTML body for rich formatting (bold, headings, links, colors). When provided, the email is sent as HTML. The plain 'body' field is still required as fallback text.
         from_address: Optional sender address to use for this message. Must be one of the account's configured email addresses. When omitted, Mail uses the account's default "Send new messages from" setting.
 
@@ -1536,6 +1920,12 @@ def compose_email(
             attachment_info=attachment_info,
             mode=mode,
             sender_override=sender_override,
+        )
+
+    # --- Plain text left open for review: native composer, unquoted body ---
+    if mode == "open" and not attachments:
+        return _open_mailto_compose(
+            account, to, subject, body, cc, bcc, sender_override
         )
 
     # --- Plain-text path: existing AppleScript approach ---
@@ -1668,6 +2058,8 @@ def compose_email(
     '''
 
     result = run_applescript(script)
+    if body and not (result or "").startswith("Error"):
+        result = f"{result}\n{_QUOTED_BODY_WARNING}"
     return result
 
 
@@ -1860,7 +2252,6 @@ def forward_email(
     safe_account = escape_applescript(account)
     safe_subject_keyword = escape_applescript(subject_keyword)
     safe_to = escape_applescript(to)
-    safe_mailbox = escape_applescript(mailbox)
     escaped_message = escape_applescript(message) if message else ""
 
     sender_script = _compose_sender_script(
@@ -1924,17 +2315,14 @@ def forward_email(
         fwd_html_paste_script = f"""
                 set visible of forwardMessage to true
                 activate
-
-                -- The paste is a blind Cmd+V: only fire it once Mail is
-                -- frontmost and its front window is THIS forward. Otherwise
-                -- raise, and the handler below closes the forward unsent.
-                {_await_window_focus_script("forwardWindowID")}
-                delay 0.8
+                delay 1.5
 
                 -- Place the prepended note on the clipboard as RTF (rendered)
                 -- plus a plain-text fallback, instead of raw HTML source which
                 -- Mail would paste twice (rendered + literal tags).
                 {_html_to_pasteboard_script(fwd_html_temp_path)}
+
+                {_require_body_focus_script("forwardWindowID", "forward", window_closed=True)}
 
                 tell application "System Events"
                     tell process "Mail"
@@ -1988,16 +2376,7 @@ tell application "Mail"
 
     try
         set targetAccount to account "{safe_account}"
-        -- Try to get mailbox
-        try
-            set targetMailbox to mailbox "{safe_mailbox}" of targetAccount
-        on error
-            if "{safe_mailbox}" is "INBOX" then
-                set targetMailbox to mailbox "Inbox" of targetAccount
-            else
-                error "Mailbox not found: {safe_mailbox}"
-            end if
-        end try
+        {build_mailbox_ref(mailbox, account_var="targetAccount")}
 
         {_find_message_script(message_id, subject_keyword, "targetMailbox")}
 
@@ -2056,8 +2435,8 @@ tell application "Mail"
             {fwd_clipboard_restore_on_error}
             -- Discard a half-built forward, but only the window this script opened.
             {_close_own_window_script("forwardWindowID")}
-            if errMsg is "{_NO_FOCUS_MARKER}" then return "{_NO_FOCUS_MARKER}"
             if errMsg is "{_NOT_SENT_MARKER}" then return "{_NOT_SENT_MARKER}"
+            if errMsg starts with "{_NO_BODY_FOCUS_PREFIX}" then return "Error: " & errMsg
             if forwardWindowID is not missing value then return "Error: " & errMsg & return & "Any forward window this call still had open was closed without saving."
             return "Error: " & errMsg
         end try
@@ -2065,6 +2444,9 @@ tell application "Mail"
         return outputText
     end tell
     """
+
+    if message:
+        script += _FOCUS_BODY_HANDLERS
 
     try:
         if message:
