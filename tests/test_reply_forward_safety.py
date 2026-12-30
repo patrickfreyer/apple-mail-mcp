@@ -17,7 +17,11 @@ from unittest.mock import MagicMock, patch
 
 from apple_mail_mcp.tools import compose as compose_tools
 
-NO_FOCUS = compose_tools._NO_FOCUS_MARKER
+# What the scripts print when the cursor can't be placed in the message body.
+NO_FOCUS = (
+    "Error: Could not place the cursor in the message's body, so nothing was "
+    "pasted or sent. The unfinished window was closed without saving."
+)
 
 
 def _completed(stdout="", returncode=0, stderr=""):
@@ -93,10 +97,8 @@ class ReplyWindowFailureTests(unittest.TestCase):
         ):
             result = _reply(mode="send")
         self.assertTrue(result.startswith("Error:"))
-        self.assertIn("front", result)
-        self.assertIn("Nothing was sent.", result)
+        self.assertIn("nothing was pasted or sent", result)
         self.assertNotIn("sent successfully", result)
-        self.assertNotIn(NO_FOCUS, result)
 
     def test_no_focus_in_draft_mode_skips_draft_verification(self):
         with (
@@ -196,7 +198,7 @@ class ReplyWindowFailureTests(unittest.TestCase):
     def test_marker_inside_the_original_subject_does_not_fake_a_failure(self):
         # The subject is quoted in a normal result and is chosen by the
         # sender. It must not be able to turn a completed send into an error.
-        for marker in (NO_FOCUS, compose_tools._NOT_SENT_MARKER):
+        for marker in (compose_tools._NO_BODY_FOCUS_PREFIX, compose_tools._NOT_SENT_MARKER):
             with self.subTest(marker=marker):
                 stdout = (
                     "SENDING REPLY\n\nReply sent successfully!\n"
@@ -259,9 +261,8 @@ class ForwardWindowFailureTests(unittest.TestCase):
         ):
             result = self._forward(message="FYI")
         self.assertTrue(result.startswith("Error:"))
-        self.assertIn("Nothing was sent.", result)
+        self.assertIn("nothing was pasted or sent", result)
         self.assertNotIn("forwarded successfully", result)
-        self.assertNotIn(NO_FOCUS, result)
 
     def test_forward_window_that_cannot_be_identified_is_reported(self):
         stdout = (
@@ -301,7 +302,7 @@ class ForwardWindowFailureTests(unittest.TestCase):
                 self.assertLess(forward, capture)
                 self.assertLess(capture, recipients)
                 self.assertNotRegex(
-                    script.replace("(id of window 1)", ""), r"\bwindow 1\b"
+                    script.replace(compose_tools._FOCUS_BODY_HANDLERS, ""), r"\bwindow 1\b"
                 )
 
     def test_open_mode_has_no_send_and_no_send_check(self):
@@ -368,7 +369,7 @@ class ComposeScriptStructureTests(unittest.TestCase):
                 script = self._reply_script(mode)
                 self.assertNotIn("window 1 saving", script)
                 self.assertNotRegex(
-                    script.replace("(id of window 1)", ""), r"\bwindow 1\b"
+                    script.replace(compose_tools._FOCUS_BODY_HANDLERS, ""), r"\bwindow 1\b"
                 )
 
     def test_draft_reply_closes_its_own_window_by_id(self):
@@ -386,12 +387,7 @@ class ComposeScriptStructureTests(unittest.TestCase):
 
     def test_reply_focus_check_precedes_paste_and_send(self):
         script = self._reply_script("send")
-        self.assertIn(
-            "set hasFocus to mailInFront and ((id of window 1) is replyWindowID)",
-            script,
-        )
-        self.assertIn('set mailInFront to (frontmost of process "Mail")', script)
-        focus = script.index(NO_FOCUS)
+        focus = script.index("if not my ammcpFocusBody(replyWindowID)")
         paste = script.index('keystroke "v"')
         send = script.index("send replyMessage")
         self.assertLess(focus, paste)
@@ -409,11 +405,39 @@ class ComposeScriptStructureTests(unittest.TestCase):
                 message="FYI",
             )
         script = mock_run.call_args.kwargs["input"].decode("utf-8")
-        self.assertLess(script.index(NO_FOCUS), script.index('keystroke "v"'))
+        self.assertLess(
+            script.index("if not my ammcpFocusBody(forwardWindowID)"),
+            script.index('keystroke "v"'),
+        )
         self.assertLess(
             script.index('keystroke "v"'), script.index("send forwardMessage")
         )
-        self.assertNotIn("delay 1.5", script)
+
+    def test_a_missed_paste_closes_the_window_and_says_so(self):
+        reply = self._reply_script("send")
+        with patch(
+            "apple_mail_mcp.tools.compose.subprocess.run",
+            return_value=_completed("x"),
+        ) as mock_run:
+            compose_tools.forward_email(
+                account="Work", subject_keyword="x", to="b@example.com", message="FYI"
+            )
+        forward = mock_run.call_args.kwargs["input"].decode("utf-8")
+        for name, script in (("reply", reply), ("forward", forward)):
+            with self.subTest(tool=name):
+                raised = script.index(compose_tools._NO_BODY_FOCUS_PREFIX)
+                message = script[raised:script.index("\n", raised)]
+                self.assertIn("window was closed without saving", message)
+                self.assertNotIn("left open", message)
+                handler = script.index("on error errMsg\n", raised)
+                closed = script.index(f"close (window id {name}WindowID) saving no", handler)
+                self.assertLess(
+                    closed,
+                    script.index(
+                        f'errMsg starts with "{compose_tools._NO_BODY_FOCUS_PREFIX}"',
+                        handler,
+                    ),
+                )
 
 
 NOT_SENT = compose_tools._NOT_SENT_MARKER
