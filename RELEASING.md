@@ -63,6 +63,11 @@ publisher:
 6. Confirm: `uvx mcp-apple-mail` (or `pip install -U mcp-apple-mail`) pulls the
    new version and starts cleanly, and the GitHub Release has the `.mcpb` asset.
 
+> **Don't leave a merged release PR untagged.** The plugin marketplace serves
+> `main`, so new plugin installs fail to start from the merge until the tag is
+> published. The daily "Plugin pin is published" workflow fails while the pinned
+> version is missing from PyPI.
+
 > No manual `.mcpb` build or release upload is needed — the tag drives all of it.
 
 ## Verifying a build locally (before tagging)
