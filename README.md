@@ -202,6 +202,40 @@ The composing tools stay registered so that `mode="draft"` and `mode="open"` kee
 }
 ```
 
+### Ask Before Sending
+
+`--read-only` blocks every send. If you want to send from chat but say yes to each message first, put [overmydeadbot](https://github.com/overmydeadbot/overmydeadbot) in front of the server. It's a separate project and needs Node 18 or later.
+
+Save this as `apple-mail-rules.yaml`:
+
+```yaml
+approve_unless:   # ask first, except when the call can't send
+  compose_email: { mode: [draft, open] }
+  reply_to_email: { mode: [draft, open] }
+  forward_email: { mode: [draft, open] }
+  manage_drafts: { action: [list, create, open] }
+```
+
+Then point your client at it, with the full path to the file:
+
+```json
+{
+  "mcpServers": {
+    "apple-mail": {
+      "command": "npx",
+      "args": [
+        "-y", "overmydeadbot@0.14.0", "--config", "/Users/you/apple-mail-rules.yaml",
+        "--", "uvx", "mcp-apple-mail"
+      ]
+    }
+  }
+}
+```
+
+Drafts, review windows, search and the other tools run as before. Deleting a draft asks too, and so does a reply without a `mode`. If your client can't show the question, the message isn't sent.
+
+The question starts with the account, recipient, subject and text. A CC or BCC is in the full list under that, so read to the end before you say yes.
+
 ### User Preferences (Optional)
 
 Set the `USER_EMAIL_PREFERENCES` environment variable to give the assistant context about your workflow:
