@@ -851,6 +851,100 @@ _DRAFT_SNAPSHOT_SCRIPT = """
             end try"""
 
 
+def _account_drafts_script(with_details: bool = False) -> str:
+    """AppleScript that sets ``accountDraftIDs`` to the ids of the drafts of
+    ``targetAccount`` (plus ``accountDraftSubjects``/``accountDraftDates``).
+
+    Reads Mail's unified ``drafts mailbox`` and filters by account id. Mail can
+    list two mailboxes named "Drafts" for a Gmail account, and
+    ``mailbox "Drafts" of account`` returns the empty one (#180). Properties
+    are read in bulk, because one read per draft takes ~0.1 s each. The bulk
+    lists only line up if Drafts didn't change in between, so the ids are read
+    again at the end and the read is repeated if they differ."""
+    details = (
+        """
+                set allDraftSubjects to subject of every message of drafts mailbox
+                set allDraftDates to date sent of every message of drafts mailbox"""
+        if with_details
+        else ""
+    )
+    sizes_match = "(count of allDraftAccounts) is (count of allDraftIDs)"
+    if with_details:
+        sizes_match += (
+            " and (count of allDraftSubjects) is (count of allDraftIDs)"
+            " and (count of allDraftDates) is (count of allDraftIDs)"
+        )
+    collect = (
+        """
+                    set end of accountDraftSubjects to item draftIndex of allDraftSubjects
+                    set end of accountDraftDates to item draftIndex of allDraftDates"""
+        if with_details
+        else ""
+    )
+    return f"""
+            set targetAccountID to id of targetAccount
+            set accountDraftIDs to {{}}
+            set accountDraftSubjects to {{}}
+            set accountDraftDates to {{}}
+            set draftsReadOK to false
+            repeat 5 times
+                set allDraftIDs to id of every message of drafts mailbox
+                try
+                    set allDraftAccounts to id of account of mailbox of every message of drafts mailbox
+                on error
+                    -- One draft without an account (e.g. On My Mac) fails the
+                    -- bulk read, so ask for each draft's account instead.
+                    set allDraftAccounts to {{}}
+                    repeat with draftIDRef in allDraftIDs
+                        set draftAccountID to ""
+                        try
+                            set draftAccountID to id of account of mailbox of («class mssg» id (contents of draftIDRef) of drafts mailbox)
+                        end try
+                        set end of allDraftAccounts to draftAccountID
+                    end repeat
+                end try{details}
+                set draftIDsAfter to id of every message of drafts mailbox
+                if draftIDsAfter is allDraftIDs and {sizes_match} then
+                    set draftsReadOK to true
+                    exit repeat
+                end if
+                delay 0.3
+            end repeat
+            if not draftsReadOK then error "Drafts kept changing while it was being read. Nothing was done; try again."
+            repeat with draftIndex from 1 to count of allDraftIDs
+                if item draftIndex of allDraftAccounts is targetAccountID then
+                    set end of accountDraftIDs to item draftIndex of allDraftIDs{collect}
+                end if
+            end repeat"""
+
+
+def _find_draft_script(draft_id: Optional[str], draft_subject: str) -> str:
+    """AppleScript that sets ``foundDraft`` to a draft of ``targetAccount``, by
+    numeric id or else by subject, or leaves it missing value.
+
+    A draft of another account is never used, also not when its id is given:
+    the account is checked again on the draft that was picked."""
+    if draft_id:
+        candidates = f"set candidateDraftIDs to {{{draft_id}}}"
+    else:
+        candidates = (
+            "set candidateDraftIDs to id of (messages of drafts mailbox whose "
+            f'subject contains "{escape_applescript(draft_subject)}")'
+        )
+    return f"""
+            {_account_drafts_script()}
+            set foundDraft to missing value
+            {candidates}
+            repeat with candidateRef in candidateDraftIDs
+                set candidateDraftID to contents of candidateRef
+                if accountDraftIDs contains candidateDraftID then
+                    set foundDraft to «class mssg» id candidateDraftID of drafts mailbox
+                    if (id of account of mailbox of foundDraft) is not targetAccountID then error "The draft found belongs to another account. Nothing was done."
+                    exit repeat
+                end if
+            end repeat"""
+
+
 def _save_hidden_draft_script(message_var: str) -> str:
     """Save a hidden (visible:false) outgoing message and find its draft id.
 
@@ -1396,20 +1490,11 @@ def reply_to_email(
         # IDs before creating the reply (which can autosave), then resolve
         # the one new exact-subject draft after close/save. Reject ambiguity
         # rather than risk verifying an older or concurrently created reply.
-        # The snapshot has its own try: an account without a mailbox named
-        # "Drafts" must still save the reply. With no snapshot the identity
-        # lookup is skipped, so verification reports FAILED instead of
-        # risking a match against an older draft.
-        draft_snapshot_script = f"""
-            set draftMailbox to missing value
-            set priorDraftIDs to {{}}
-            set draftSnapshotOK to false
-            try
-                {build_mailbox_ref("Drafts", var_name="draftMailbox")}
-                set priorDraftIDs to id of every message of draftMailbox
-                set draftSnapshotOK to true
-            end try
-        """
+        # The snapshot has its own try: a Drafts mailbox Mail can't read must
+        # still let the reply be saved. With no snapshot the identity lookup is
+        # skipped, so verification reports FAILED instead of risking a match
+        # against an older draft.
+        draft_snapshot_script = _DRAFT_SNAPSHOT_SCRIPT
         # Save the reply explicitly, then close its own window (captured by
         # id), never `window 1`: that is whichever Mail window is in front,
         # which may be the user's (#157). `close ... saving yes` is not
@@ -1443,9 +1528,14 @@ def reply_to_email(
                 if draftSnapshotOK then
                     repeat 20 times
                         set newDraftMessageIDs to {}
-                        set matchingDrafts to (messages of draftMailbox whose subject is savedReplySubject)
+                        set matchingDrafts to (get messages of drafts mailbox whose subject is savedReplySubject)
                         repeat with candidate in matchingDrafts
-                            if priorDraftIDs does not contain (id of candidate) then
+                            -- The unified Drafts mailbox holds all accounts' drafts.
+                            set candidateAccountID to ""
+                            try
+                                set candidateAccountID to id of account of mailbox of candidate
+                            end try
+                            if candidateAccountID is (id of targetAccount) and priorDraftIDs does not contain (id of candidate) then
                                 set candidateMessageID to message id of candidate
                                 if candidateMessageID is missing value then set candidateMessageID to ""
                                 if newDraftMessageIDs does not contain candidateMessageID then
@@ -2644,9 +2734,7 @@ def manage_drafts(
     if id_error:
         return id_error.replace("message_id", "draft_id")
     # send/open/delete find their draft by id when given, else by subject.
-    find_draft_script = _find_message_script(
-        draft_id, draft_subject or "", "draftsMailbox", found_var="foundDraft"
-    )
+    find_draft_script = _find_draft_script(draft_id, draft_subject or "")
     draft_target = f"id {draft_id}" if draft_id else escape_applescript(draft_subject or "")
 
     if action == "list":
@@ -2656,21 +2744,22 @@ def manage_drafts(
 
             try
                 set targetAccount to account "{safe_account}"
-                set draftsMailbox to mailbox "Drafts" of targetAccount
-                set draftMessages to every message of draftsMailbox
-                set draftCount to count of draftMessages
+                {_account_drafts_script(with_details=True)}
+                set draftCount to count of accountDraftIDs
 
                 set outputText to outputText & "Found " & draftCount & " draft(s)" & return & return
 
-                repeat with aDraft in draftMessages
-                    try
-                        set draftSubject to subject of aDraft
-                        set draftDate to date sent of aDraft
-
-                        set outputText to outputText & "✉ " & draftSubject & return
-                        set outputText to outputText & "   ID: " & (id of aDraft) & return
+                repeat with draftIndex from 1 to draftCount
+                    set draftSubject to item draftIndex of accountDraftSubjects
+                    if draftSubject is missing value or draftSubject is "" then set draftSubject to "(no subject)"
+                    set draftDate to item draftIndex of accountDraftDates
+                    set outputText to outputText & "✉ " & draftSubject & return
+                    set outputText to outputText & "   ID: " & (item draftIndex of accountDraftIDs) & return
+                    if draftDate is missing value then
+                        set outputText to outputText & "   Created: unknown" & return & return
+                    else
                         set outputText to outputText & "   Created: " & (draftDate as string) & return & return
-                    end try
+                    end if
                 end repeat
 
             on error errMsg
@@ -2773,7 +2862,6 @@ def manage_drafts(
 
             try
                 set targetAccount to account "{safe_account}"
-                set draftsMailbox to mailbox "Drafts" of targetAccount
                 {find_draft_script}
 
                 if foundDraft is not missing value then
@@ -2807,7 +2895,6 @@ def manage_drafts(
 
             try
                 set targetAccount to account "{safe_account}"
-                set draftsMailbox to mailbox "Drafts" of targetAccount
                 {find_draft_script}
 
                 if foundDraft is not missing value then
@@ -2843,7 +2930,6 @@ def manage_drafts(
 
             try
                 set targetAccount to account "{safe_account}"
-                set draftsMailbox to mailbox "Drafts" of targetAccount
                 {find_draft_script}
 
                 if foundDraft is not missing value then

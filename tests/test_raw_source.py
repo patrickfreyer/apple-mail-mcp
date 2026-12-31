@@ -224,6 +224,15 @@ class LocalizedDraftsTests(unittest.TestCase):
         script = self._script("DRAFTS")
         self.assertIn('{"DRAFTS", "Drafts", "Borradores"', script)
 
+    def test_unified_drafts_come_first_and_only_from_the_account(self):
+        # `mailbox "Drafts" of account` can be Gmail's empty second one (#180).
+        script = self._script("Drafts")
+        lookup = script.index('get messages of drafts mailbox whose message id is "abc@example.com"')
+        check = script.index("if candidateAccountID is targetAccountID", lookup)
+        found = script.index("return source of foundDraft", check)
+        self.assertLess(found, script.index("__mailboxLookupName"))
+        self.assertNotIn("drafts mailbox", self._script("Archive"))
+
     def test_other_mailboxes_keep_the_direct_lookup(self):
         script = self._script("Archive")
         self.assertIn('mailbox "Archive"', script)

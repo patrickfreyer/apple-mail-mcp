@@ -146,6 +146,30 @@ def get_email_source(
 
     mailbox_resolution = build_mailbox_ref(mailbox, var_name="targetMailbox")
 
+    # Mail can list two mailboxes named "Drafts" for a Gmail account and
+    # return the empty one by name (#180), so look in the unified Drafts
+    # mailbox first and accept only a match in the requested account.
+    unified_drafts_lookup = ""
+    if mailbox.strip().lower() == "drafts":
+        unified_drafts_lookup = f"""
+        set targetAccountID to id of targetAccount
+        set foundDraft to missing value
+        try
+            repeat with candidateRef in (get messages of drafts mailbox {match_clause})
+                set candidateDraft to contents of candidateRef
+                set candidateAccountID to ""
+                try
+                    set candidateAccountID to id of account of mailbox of candidateDraft
+                end try
+                if candidateAccountID is targetAccountID then
+                    set foundDraft to candidateDraft
+                    exit repeat
+                end if
+            end repeat
+        end try
+        if foundDraft is not missing value then return source of foundDraft
+"""
+
     script = f'''
     tell application "Mail"
         try
@@ -153,7 +177,7 @@ def get_email_source(
         on error
             return "Error: account not found: {escape_applescript(account)}"
         end try
-
+{unified_drafts_lookup}
         try
             {mailbox_resolution}
         on error errMsg
