@@ -1199,6 +1199,11 @@ def _verify_saved_reply_body(
         raw_source = get_email_source(
             account=account, message_id=message_id, mailbox="Drafts"
         )
+    except AppleScriptTimeout:
+        return (
+            "Status: FAILED — Verification: re-reading the saved draft timed out. "
+            "Check Drafts before retrying."
+        )
     except TimeoutError:
         # The draft is already saved; a busy automation lock only prevents
         # re-reading it. Report that, rather than letting the caller's lock

@@ -192,6 +192,15 @@ class ReplyWindowFailureTests(unittest.TestCase):
         for result in (draft, opened, html, forward):
             self.assertNotIn("been sent", result)
 
+    def test_timeout_while_checking_the_saved_draft_says_it_is_saved(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.get_email_source",
+            side_effect=compose_tools.AppleScriptTimeout("timed out"),
+        ):
+            result = compose_tools._verify_saved_reply_body("Work", "id@x", "Body")
+        self.assertTrue(result.startswith("Status: FAILED"), result)
+        self.assertIn("saved draft timed out. Check Drafts before retrying", result)
+
     def test_forward_send_timeout_says_it_may_have_been_sent(self):
         with patch(
             "apple_mail_mcp.tools.compose.subprocess.run",
