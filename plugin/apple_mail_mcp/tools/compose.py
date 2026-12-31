@@ -47,8 +47,26 @@ _COMPOSE_FONT_STYLE = (
 # is not confirmed (e.g. the pasted text ended up in a recipient field, or
 # Mail is showing a prompt). The window is left open for the user.
 _NOT_SENT_MARKER = "AMMCP_NOT_SENT"
+# A failed draft save: the reply window is left open, it holds the only copy.
 _SAVE_FAILED_PREFIX = "Could not save the reply as a draft"
 _NO_BODY_FOCUS_PREFIX = "Could not place the cursor"
+# Returned when an internet_message_id matches more than one message in the
+# mailbox. Nothing was opened, sent or saved.
+_AMBIGUOUS_ID_MARKER = "AMMCP_AMBIGUOUS_ID"
+
+
+def _message_id_spellings(internet_message_id):
+    """Return the RFC Message-ID with and without angle brackets, or None.
+
+    Mail reports `message id` with brackets, callers often hold it without.
+    Whitespace or brackets inside the id mean it is not a Message-ID.
+    """
+    core = (internet_message_id or "").strip()
+    if core.startswith("<") and core.endswith(">"):
+        core = core[1:-1]
+    if not core or any(ch in core for ch in "<>\r\n\t "):
+        return None
+    return core, f"<{core}>"
 
 
 def _send_and_confirm_script(message_var, id_var):
@@ -132,6 +150,12 @@ def _compose_window_failure(output_text, action):
             "it or may be showing a prompt, so it may or may not go out. The "
             f"window was left open if it had not closed. Check any open {action} window and the Outbox and Sent "
             "mailboxes before retrying, so the message is not sent twice."
+        )
+    if output_text == _AMBIGUOUS_ID_MARKER:
+        return (
+            f"Error: internet_message_id matches more than one message in this "
+            f"mailbox, so the {action} was not created. Nothing was opened, "
+            "sent or saved."
         )
     return None
 
@@ -753,15 +777,22 @@ def _find_message_script(
     subject_keyword: str,
     mailbox_var: str,
     found_var: str = "foundMessage",
+    internet_message_id: Optional[Tuple[str, str]] = None,
 ) -> str:
     """AppleScript that sets ``found_var`` (or leaves it missing value).
 
-    With a message_id the message is looked up directly, so a recurring
-    subject can't pick the wrong message. Otherwise the first message whose
-    subject contains the keyword wins.
+    With a numeric Mail ``message_id`` the message is looked up directly, so
+    a recurring subject can't pick the wrong message. With an
+    ``internet_message_id`` (the two spellings from ``_message_id_spellings``)
+    Mail is asked for the messages in ``mailbox_var`` carrying that RFC
+    Message-ID: one match is used, none leaves ``found_var`` unset, and
+    several set ``ambiguousCount`` so the caller refuses instead of picking
+    one. Otherwise the first message whose subject contains the keyword wins.
+    ``ambiguousCount`` is always defined.
     """
     if message_id:
         return f"""
+        set ambiguousCount to 0
         set {found_var} to missing value
         try
             set {found_var} to «class mssg» id {message_id} of {mailbox_var}
@@ -770,12 +801,30 @@ def _find_message_script(
         on error
             set {found_var} to missing value
         end try"""
-    return f"""
+    if internet_message_id:
+        conditions = " or ".join(
+            f'message id is "{escape_applescript(spelling)}"'
+            for spelling in internet_message_id
+        )
+        return f"""
+        set ambiguousCount to 0
         set {found_var} to missing value
-        repeat with aMessage in (every message of {mailbox_var})
+        set idMatches to (every message of {mailbox_var} whose {conditions})
+        if (count of idMatches) is 1 then
+            set {found_var} to item 1 of idMatches
+        else if (count of idMatches) is greater than 1 then
+            set ambiguousCount to count of idMatches
+        end if"""
+    return f"""
+        set ambiguousCount to 0
+        set {found_var} to missing value
+        -- Loop over a fixed list and keep the message itself: a reference by
+        -- position would point to another message once new mail arrives.
+        set candidateMessages to (get every message of {mailbox_var})
+        repeat with aMessage in candidateMessages
             try
                 if subject of aMessage contains "{escape_applescript(subject_keyword)}" then
-                    set {found_var} to aMessage
+                    set {found_var} to contents of aMessage
                     exit repeat
                 end if
             end try
@@ -1129,8 +1178,8 @@ def _verify_saved_reply_body(
 @inject_preferences
 def reply_to_email(
     account: str,
-    subject_keyword: str,
-    reply_body: str,
+    subject_keyword: str = "",
+    reply_body: str = "",
     reply_to_all: bool = False,
     cc: Optional[str] = None,
     bcc: Optional[str] = None,
@@ -1140,13 +1189,14 @@ def reply_to_email(
     body_html: Optional[str] = None,
     from_address: Optional[str] = None,
     mailbox: str = "INBOX",
+    internet_message_id: Optional[str] = None,
 ) -> str:
     """
-    Reply to an email matching a subject keyword.
+    Reply to an email matching a subject keyword or an RFC Message-ID.
 
     Args:
         account: Account name (e.g., "Gmail", "Work")
-        subject_keyword: Keyword to search for in email subjects
+        subject_keyword: Keyword to search for in email subjects. Ignored when internet_message_id is given; required otherwise.
         reply_body: The body text of the reply
         reply_to_all: If True, reply to all recipients; if False, reply only to sender (default: False)
         cc: Optional CC recipients, comma-separated for multiple
@@ -1157,10 +1207,17 @@ def reply_to_email(
         body_html: Optional HTML body for rich formatting (bold, headings, links, colors). When provided, the reply is pasted as HTML. The plain 'reply_body' field is still required as fallback text.
         from_address: Optional sender address to use for this reply. Must be one of the account's configured email addresses. When omitted, Mail uses the account's default "Send new messages from" setting.
         mailbox: Mailbox to look for the message in (default: "INBOX", which also matches localized inbox names). Use "/" for nested folders, e.g. "Projects/2026/Private".
+        internet_message_id: Optional RFC Message-ID of the exact message to reply to (with or without angle brackets). Takes precedence over subject_keyword. Searched only in `mailbox`; no match or more than one match is an error and no window is opened.
 
     Returns:
         Confirmation message with details of the reply sent, saved draft, or opened draft
     """
+
+    spellings = _message_id_spellings(internet_message_id)
+    if internet_message_id is not None and internet_message_id.strip() and not spellings:
+        return "Error: internet_message_id is not a valid Message-ID."
+    if not spellings and not subject_keyword.strip():
+        return "Error: provide subject_keyword or internet_message_id"
 
     # Resolve the delivery mode and apply the read-only guard before anything
     # else: the temp files written below would otherwise leak on refusal.
@@ -1199,6 +1256,14 @@ def reply_to_email(
     # Escape all user inputs for AppleScript
     safe_account = escape_applescript(account)
     safe_subject_keyword = escape_applescript(subject_keyword)
+    safe_match_label = (
+        f"Message-ID {escape_applescript(spellings[1])}"
+        if spellings
+        else safe_subject_keyword
+    )
+    find_script = _find_message_script(
+        None, subject_keyword, "inboxMailbox", internet_message_id=spellings
+    )
 
     # Write reply body to a temp file to avoid AppleScript string escaping
     # issues with special characters (em dashes, curly quotes, colons, etc.)
@@ -1432,20 +1497,7 @@ tell application "Mail"
 
         set targetAccount to account "{safe_account}"
         {build_mailbox_ref(mailbox, account_var="targetAccount", var_name="inboxMailbox")}
-        set inboxMessages to every message of inboxMailbox
-        set foundMessage to missing value
-
-        -- Find the first matching message
-        repeat with aMessage in inboxMessages
-            try
-                set messageSubject to subject of aMessage
-
-                if messageSubject contains "{safe_subject_keyword}" then
-                    set foundMessage to aMessage
-                    exit repeat
-                end if
-            end try
-        end repeat
+        {find_script}
 
         if foundMessage is not missing value then
             set messageSubject to subject of foundMessage
@@ -1544,7 +1596,11 @@ tell application "Mail"
 
     script += f"""
             else
-                set outputText to outputText & "No email found matching: {safe_subject_keyword} (searched mailbox: {escape_applescript(mailbox)})" & return
+                if ambiguousCount is greater than 1 then
+                    set outputText to "{_AMBIGUOUS_ID_MARKER}"
+                else
+                    set outputText to outputText & "No email found matching: {safe_match_label} (searched mailbox: {escape_applescript(mailbox)})" & return
+                end if
             end if
 
             -- Clean up temp files
@@ -2097,6 +2153,16 @@ def compose_email(
     return result
 
 
+def _forward_target_desc(message_id, internet_message_id, subject_keyword) -> str:
+    """How a "no email found" line names what forward_email looked for
+    (already escaped for AppleScript)."""
+    if message_id:
+        return f"id {message_id}"
+    if internet_message_id:
+        return f"Message-ID {escape_applescript(internet_message_id[1])}"
+    return escape_applescript(subject_keyword)
+
+
 def _forward_as_hidden_draft(
     account: str,
     to: str,
@@ -2107,6 +2173,7 @@ def _forward_as_hidden_draft(
     bcc: Optional[str],
     sender_override: Optional[str],
     message_id: Optional[str],
+    internet_message_id: Optional[Tuple[str, str]] = None,
 ) -> str:
     """forward_email(mode="draft"): save a forward without opening a window.
 
@@ -2123,7 +2190,7 @@ def _forward_as_hidden_draft(
                 f'with properties {{address:"{escape_applescript(addr)}"}}\n'
             )
     note = f"{message.rstrip()}\n\n" if message else ""
-    target_desc = f"id {message_id}" if message_id else escape_applescript(subject_keyword)
+    target_desc = _forward_target_desc(message_id, internet_message_id, subject_keyword)
     sender_script = _compose_sender_script(
         "forwardMessage", "targetAccount", sender_override
     )
@@ -2135,9 +2202,11 @@ tell application "Mail"
     try
         set targetAccount to account "{escape_applescript(account)}"
         {build_mailbox_ref(mailbox, account_var="targetAccount")}
-        {_find_message_script(message_id, subject_keyword, "targetMailbox")}
+        {_find_message_script(message_id, subject_keyword, "targetMailbox", internet_message_id=internet_message_id)}
 
-        if foundMessage is missing value then
+        if ambiguousCount is greater than 1 then
+            set outputText to "{_AMBIGUOUS_ID_MARKER}"
+        else if foundMessage is missing value then
             set outputText to outputText & "⚠ No email found matching: {target_desc}" & return
         else
             set messageSubject to subject of foundMessage
@@ -2215,7 +2284,8 @@ tell application "Mail"
 end tell
 '''
     try:
-        return run_applescript(script)
+        output_text = run_applescript(script)
+        return _compose_window_failure(output_text, "forward") or output_text
     except TimeoutError:
         return MAIL_AUTOMATION_BUSY_ERROR
     finally:
@@ -2235,6 +2305,7 @@ def forward_email(
     from_address: Optional[str] = None,
     mode: str = "send",
     message_id: Optional[str] = None,
+    internet_message_id: Optional[str] = None,
 ) -> str:
     """
     Forward an email to one or more recipients.
@@ -2242,7 +2313,7 @@ def forward_email(
     Args:
         account: Account name (e.g., "Gmail", "Work")
         to: Recipient email address(es), comma-separated for multiple
-        subject_keyword: Keyword to search for in email subjects (ignored with message_id)
+        subject_keyword: Keyword to search for in email subjects. Ignored when message_id or internet_message_id is given; required otherwise.
         message: Optional message to add before forwarded content
         mailbox: Mailbox to search in (default: "INBOX")
         cc: Optional CC recipients, comma-separated for multiple
@@ -2250,6 +2321,7 @@ def forward_email(
         from_address: Optional sender address to use when forwarding. Must be one of the account's configured email addresses. When omitted, Mail uses the account's default "Send new messages from" setting.
         mode: "send" (default), "open" (Mail's own forward in a compose window, left for review, not sent), or "draft" (saved to Drafts without opening a window). A draft is rebuilt from the original: its plain-text body under a "Begin forwarded message:" header, with copies of the original attachments. It has no HTML formatting.
         message_id: Numeric internal Mail id returned by search_emails; overrides subject_keyword
+        internet_message_id: Optional RFC Message-ID of the exact message to forward (with or without angle brackets), as returned by search_emails. Takes precedence over subject_keyword; pass it or message_id, not both. Searched only in `mailbox`; no match or more than one match is an error and nothing is created.
 
     Returns:
         Confirmation message with details of forwarded email
@@ -2267,8 +2339,17 @@ def forward_email(
     message_id, id_error = _normalize_message_id(message_id)
     if id_error:
         return id_error
-    if not message_id and not subject_keyword:
-        return "Error: subject_keyword or message_id is required"
+
+    spellings = _message_id_spellings(internet_message_id)
+    if internet_message_id is not None and internet_message_id.strip() and not spellings:
+        return "Error: internet_message_id is not a valid Message-ID."
+    if message_id and spellings:
+        return "Error: pass message_id or internet_message_id, not both"
+    if not message_id and not spellings and not subject_keyword.strip():
+        return "Error: subject_keyword, message_id or internet_message_id is required"
+    # A draft or an opened forward can be addressed later in Mail, as before.
+    if mode == "send" and not to.replace(",", " ").strip():
+        return "Error: 'to' is required to send a forward."
 
     message = _strip_cdata_wrappers(message)
 
@@ -2279,7 +2360,7 @@ def forward_email(
     if mode == "draft":
         return _forward_as_hidden_draft(
             account, to, subject_keyword, message, mailbox, cc, bcc,
-            sender_override, message_id,
+            sender_override, message_id, spellings,
         )
 
     # Escape all user inputs for AppleScript
@@ -2287,6 +2368,9 @@ def forward_email(
     safe_subject_keyword = escape_applescript(subject_keyword)
     safe_to = escape_applescript(to)
     escaped_message = escape_applescript(message) if message else ""
+    find_script = _find_message_script(
+        message_id, subject_keyword, "targetMailbox", internet_message_id=spellings
+    )
 
     sender_script = _compose_sender_script(
         "forwardMessage", "targetAccount", sender_override
@@ -2389,7 +2473,7 @@ def forward_email(
     else:  # open: leave Mail's compose window up for review
         finish_script = "set visible of forwardMessage to true\n            activate"
         success_text = "Forward opened in Mail for review. Edit and send when ready."
-    target_desc = f"id {message_id}" if message_id else safe_subject_keyword
+    target_desc = _forward_target_desc(message_id, spellings, subject_keyword)
 
     use_frameworks = ""
     if message:
@@ -2410,7 +2494,7 @@ tell application "Mail"
         set targetAccount to account "{safe_account}"
         {build_mailbox_ref(mailbox, account_var="targetAccount")}
 
-        {_find_message_script(message_id, subject_keyword, "targetMailbox")}
+        {find_script}
 
         if foundMessage is not missing value then
             set messageSubject to subject of foundMessage
@@ -2457,6 +2541,9 @@ tell application "Mail"
 
     script += f"""
             else
+                if ambiguousCount is greater than 1 then
+                    return "{_AMBIGUOUS_ID_MARKER}"
+                end if
                 set outputText to outputText & "⚠ No email found matching: {target_desc}" & return
             end if
 

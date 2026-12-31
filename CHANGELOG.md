@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `reply_to_email` and `forward_email` take an optional `internet_message_id`: the RFC Message-ID that `search_emails` and `list_inbox_emails` return, with or without angle brackets. It selects the exact message in the given `mailbox` and wins over `subject_keyword`, so a recurring subject can't pick the wrong thread. Matches are counted before anything is opened: no match is "No email found", more than one is an error and nothing is created. `subject_keyword` and `reply_body` now default to `""`, with a clear error when no selector is given; calls that pass a keyword behave as before. In `forward_email` it works in all three modes; pass it or the numeric `message_id`, not both (#164 by @herbeckrobin, toward #80).
+
 ### Fixed
 - `reply_to_email` and `forward_email` check after sending that the compose window is gone. If it is still open after 5 seconds, or Mail reports an error once the send has started, they leave the message alone and ask you to check the Outbox and Sent before retrying, instead of reporting success or a failure that invites a second send. When the text can't be inserted, the half-built message is now closed without Mail's "Save this message as a draft?" prompt, and the result says if its window is still open. `reply_to_email` refuses to send or save a reply with no text and no attachments before touching Mail. A timeout in send mode now says the message may have gone out, and a draft that was saved but can't be looked up is no longer reported as an error (#163 by @herbeckrobin, toward #80).
 

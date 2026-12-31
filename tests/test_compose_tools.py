@@ -546,7 +546,7 @@ class ReplyToEmailMailboxTests(unittest.TestCase):
     def test_default_still_resolves_localized_inbox(self):
         script = self._render()
         self.assertIn('"Posteingang"', script)
-        self.assertIn("set inboxMessages to every message of inboxMailbox", script)
+        self.assertIn("set candidateMessages to (get every message of inboxMailbox)", script)
 
     def test_nested_mailbox_is_resolved_from_the_account(self):
         script = self._render(mailbox="ASF/Projects/Magpie/Private")
@@ -559,7 +559,7 @@ class ReplyToEmailMailboxTests(unittest.TestCase):
         self.assertNotIn('"Posteingang"', script)
         self.assertLess(
             script.index('mailbox "Private" of mailbox "Magpie"'),
-            script.index("set inboxMessages to every message of inboxMailbox"),
+            script.index("set candidateMessages to (get every message of inboxMailbox)"),
         )
 
     def test_mailbox_name_is_escaped(self):
