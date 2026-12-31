@@ -473,6 +473,8 @@ class SendNotCompletedTests(unittest.TestCase):
         self.assertTrue(result.startswith("Error:"))
         self.assertIn("could not confirm", result)
         self.assertIn("left open", result)
+        self.assertIn("any open reply window", result)
+        self.assertNotIn("{", result)
         self.assertIn("before retrying", result)
         self.assertNotIn("sent successfully", result)
         self.assertNotIn(NOT_SENT, result)

@@ -136,7 +136,7 @@ def _compose_window_failure(output_text, action):
             f"Error: could not confirm that Mail sent the {action}: its window "
             "was still open 5 seconds after sending, or Mail reported a problem. Mail may still be sending "
             "it or may be showing a prompt, so it may or may not go out. The "
-            "window was left open if it had not closed. Check any open {action} window and the Outbox and Sent "
+            f"window was left open if it had not closed. Check any open {action} window and the Outbox and Sent "
             "mailboxes before retrying, so the message is not sent twice."
         )
     return None
