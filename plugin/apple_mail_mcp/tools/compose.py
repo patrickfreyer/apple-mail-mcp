@@ -21,6 +21,7 @@ from apple_mail_mcp.tools.reply_verification import (
     verify_recipients,
 )
 from apple_mail_mcp.core import (
+    AppleScriptTimeout,
     inject_preferences,
     escape_applescript,
     run_applescript,
@@ -68,18 +69,29 @@ def _message_id_spellings(internet_message_id):
     return core, f"<{core}>"
 
 
-def _await_send_completed_script(id_var):
-    """AppleScript (inside `tell application "Mail"`) to run right after `send`.
-    A sent message closes its compose window; if the window with `id_var` is
-    still there after ~5s the send is not confirmed, so raise
-    `_NOT_SENT_MARKER` instead of letting the caller report success. The
-    error handler leaves that window open."""
-    return f"""set stillOpen to true
+def _send_and_confirm_script(message_var, id_var):
+    """AppleScript (inside `tell application "Mail"`) that sends a message and
+    checks that Mail took it. A sent message closes its compose window; if the
+    window with `id_var` is still there after ~5s, or Mail's `send` answers
+    false, the send is not confirmed, so raise `_NOT_SENT_MARKER` instead of
+    letting the caller report success.
+
+    `sendAttempted` tells the error handler that the message may be on its way
+    whatever fails from here on. Only "no such window" (-1728) counts as
+    closed: any other error says nothing about the window."""
+    return f"""set sendAttempted to true
+            send {message_var}
+            set sendAnswer to missing value
+            try
+                set sendAnswer to result
+            end try
+            if sendAnswer is false then error "{_NOT_SENT_MARKER}"
+            set stillOpen to true
             repeat 50 times
                 try
                     set probeId to id of (window id {id_var})
-                on error
-                    set stillOpen to false
+                on error number probeError
+                    if probeError is -1728 then set stillOpen to false
                 end try
                 if not stillOpen then exit repeat
                 delay 0.1
@@ -87,19 +99,44 @@ def _await_send_completed_script(id_var):
             if stillOpen then error "{_NOT_SENT_MARKER}" """
 
 
-def _close_own_window_script(id_var):
+def _discard_own_message_script(message_var, id_var, what):
     """AppleScript (inside an `on error errMsg` handler) that discards the
-    compose window this script opened and nothing else. Closing by id (never
-    `window 1`) means a window the user already had open can't be hit.
+    message this script created and nothing else, and says in `discardNote`
+    what became of its window.
 
-    The window is left alone when the send could not be confirmed: Mail may
-    still be sending or be showing a prompt, and closing it unsaved would
-    either discard the text or race a send that is about to go out. It is also
-    left alone when saving a draft failed, since it then holds the only copy."""
-    return f"""if {id_var} is not missing value and errMsg is not "{_NOT_SENT_MARKER}" and not (errMsg starts with "{_SAVE_FAILED_PREFIX}") then
+    It closes the message, not its window: on Mail 16 `close window ... saving
+    no` leaves an edited message open behind a "Save this message as a draft?"
+    prompt and reports no error, while closing the message asks nothing. It
+    also can't hit a window of the user's.
+
+    Once a send was attempted the message is left alone and the error becomes
+    `_NOT_SENT_MARKER`: closing it would discard the text or race a send that
+    is about to go out. It is also left alone when saving a draft failed, since
+    it then holds the only copy."""
+    return f"""set discardNote to ""
+            if sendAttempted then
+                set errMsg to "{_NOT_SENT_MARKER}"
+            else if {message_var} is not missing value and not (errMsg starts with "{_SAVE_FAILED_PREFIX}") then
                 try
-                    close (window id {id_var}) saving no
+                    close {message_var} saving no
                 end try
+                if {id_var} is not missing value then
+                    set windowGone to false
+                    repeat 20 times
+                        try
+                            set probeId to id of (window id {id_var})
+                        on error number probeError
+                            if probeError is -1728 then set windowGone to true
+                        end try
+                        if windowGone then exit repeat
+                        delay 0.1
+                    end repeat
+                    if windowGone then
+                        set discardNote to " The unfinished {what} was closed without saving; if Mail had already autosaved it, an incomplete draft may remain in Drafts."
+                    else
+                        set discardNote to " The unfinished {what} may still be open in Mail; review or close it there."
+                    end if
+                end if
             end if"""
 
 
@@ -115,9 +152,9 @@ def _compose_window_failure(output_text, action):
     if output_text == _NOT_SENT_MARKER:
         return (
             f"Error: could not confirm that Mail sent the {action}: its window "
-            "was still open 5 seconds after sending. Mail may still be sending "
+            "was still open 5 seconds after sending, or Mail reported a problem. Mail may still be sending "
             "it or may be showing a prompt, so it may or may not go out. The "
-            "window was left open. Check that window and the Outbox and Sent "
+            "window was left open if it had not closed. Check any open {action} window and the Outbox and Sent "
             "mailboxes before retrying, so the message is not sent twice."
         )
     if output_text == _AMBIGUOUS_ID_MARKER:
@@ -900,9 +937,7 @@ def _draft_saved_lines(success_text: str) -> str:
 # pasted or sent.
 _WINDOW_SNAPSHOT_SCRIPT = """
             set priorWindowIDs to {}
-            try
-                set priorWindowIDs to id of every window
-            end try
+            set priorWindowIDs to id of every window
 """
 _REPLY_WINDOW_SNAPSHOT_SCRIPT = _WINDOW_SNAPSHOT_SCRIPT
 
@@ -1073,22 +1108,20 @@ def _require_body_focus_script(
     id_var: str,
     what: str,
     handler: str = "ammcpFocusBody",
-    window_closed: bool = False,
+    discarded: bool = False,
 ) -> str:
     """AppleScript that raises unless the cursor is in the body of `id_var`.
 
-    `window_closed` says that the caller's error handler discards the window
-    (`_close_own_window_script`), so that the message matches what happens."""
-    if window_closed:
-        aftermath = (
-            f"The unfinished {what} window was closed without saving; if Mail had "
-            "already autosaved it, an incomplete draft may remain in Drafts."
-        )
-    else:
-        aftermath = f"The {what} may be left open in Mail; review or close it there."
+    `discarded` says that the caller's error handler discards the message
+    (`_discard_own_message_script`) and reports what became of the window."""
+    aftermath = (
+        ""
+        if discarded
+        else f" The {what} may be left open in Mail; review or close it there."
+    )
     return (
         f'if not my {handler}({id_var}) then error "{_NO_BODY_FOCUS_PREFIX} '
-        f"in the {what}'s body, so nothing was pasted or sent. {aftermath}\" "
+        f"in the {what}'s body, so nothing was pasted or sent.{aftermath}\" "
         "& my ammcpFocusErrorDetail()"
     )
 
@@ -1337,9 +1370,8 @@ def reply_to_email(
         post_paste_action = f"""
                 delay 0.5
                 tell application "Mail"
-                    send replyMessage
-                end tell
-                {_await_send_completed_script("replyWindowID")}"""
+                    {_send_and_confirm_script("replyMessage", "replyWindowID")}
+                end tell"""
         success_text = "Reply sent successfully!"
     elif effective_mode == "open":
         header_text = "OPENING REPLY FOR REVIEW"
@@ -1402,32 +1434,39 @@ def reply_to_email(
         # Message-ID. Two distinct Message-IDs are still rejected as ambiguous.
         draft_identity_script = """
             set savedDraftMessageID to ""
-            if draftSnapshotOK then
-                repeat 20 times
-                    set newDraftMessageIDs to {}
-                    set matchingDrafts to (messages of draftMailbox whose subject is savedReplySubject)
-                    repeat with candidate in matchingDrafts
-                        if priorDraftIDs does not contain (id of candidate) then
-                            set candidateMessageID to message id of candidate
-                            if candidateMessageID is missing value then set candidateMessageID to ""
-                            if newDraftMessageIDs does not contain candidateMessageID then
-                                set end of newDraftMessageIDs to candidateMessageID
+            -- The draft is saved by now: a failing lookup must not be reported
+            -- as a failed save, which would invite a second draft.
+            try
+                if draftSnapshotOK then
+                    repeat 20 times
+                        set newDraftMessageIDs to {}
+                        set matchingDrafts to (messages of draftMailbox whose subject is savedReplySubject)
+                        repeat with candidate in matchingDrafts
+                            if priorDraftIDs does not contain (id of candidate) then
+                                set candidateMessageID to message id of candidate
+                                if candidateMessageID is missing value then set candidateMessageID to ""
+                                if newDraftMessageIDs does not contain candidateMessageID then
+                                    set end of newDraftMessageIDs to candidateMessageID
+                                end if
+                            end if
+                        end repeat
+                        if (count of newDraftMessageIDs) is greater than 1 then exit repeat
+                        if (count of newDraftMessageIDs) is 1 then
+                            set candidateMessageID to item 1 of newDraftMessageIDs
+                            if candidateMessageID is not "" then
+                                set savedDraftMessageID to candidateMessageID
+                                exit repeat
                             end if
                         end if
+                        delay 0.25
                     end repeat
-                    if (count of newDraftMessageIDs) is greater than 1 then exit repeat
-                    if (count of newDraftMessageIDs) is 1 then
-                        set candidateMessageID to item 1 of newDraftMessageIDs
-                        if candidateMessageID is not "" then
-                            set savedDraftMessageID to candidateMessageID
-                            exit repeat
-                        end if
-                    end if
-                    delay 0.25
-                end repeat
-            else
-                set outputText to outputText & "Note: could not read the Drafts mailbox, so the saved draft cannot be verified." & return
-            end if
+                else
+                    set outputText to outputText & "Note: could not read the Drafts mailbox, so the saved draft cannot be verified." & return
+                end if
+            on error identityError
+                set savedDraftMessageID to ""
+                set outputText to outputText & "Note: the draft was saved, but it could not be looked up in Drafts (" & identityError & ")." & return
+            end try
             set outputText to outputText & "Saved draft Message-ID: " & savedDraftMessageID & return
         """
 
@@ -1452,7 +1491,9 @@ use scripting additions
 tell application "Mail"
     set outputText to "{header_text}" & return & return
 
+    set replyMessage to missing value
     set replyWindowID to missing value
+    set sendAttempted to false
     try
         -- Read reply body from temp file (for output text only)
         {read_body_script}
@@ -1526,7 +1567,7 @@ tell application "Mail"
                 end tell
                 -- settle delay so the compose window's body holds keyboard focus
                 delay 0.8
-                {_require_body_focus_script("replyWindowID", "reply", window_closed=True)}
+                {_require_body_focus_script("replyWindowID", "reply", discarded=True)}
                 tell process "Mail"
                     keystroke "v" using command down
                 end tell
@@ -1575,15 +1616,14 @@ tell application "Mail"
                 {cleanup_script}
                 {html_cleanup_script}
             end try
-            -- Discard a half-built reply, but only the window this script opened.
-            {_close_own_window_script("replyWindowID")}
+            -- Discard a half-built reply, but only the one this script created.
+            {_discard_own_message_script("replyMessage", "replyWindowID", "reply")}
             if errMsg is "{_NOT_SENT_MARKER}" then
                 set outputText to "{_NOT_SENT_MARKER}"
             else if errMsg starts with "Could not identify the reply's own window" or errMsg starts with "{_SAVE_FAILED_PREFIX}" or errMsg starts with "{_NO_BODY_FOCUS_PREFIX}" then
-                set outputText to "Error: " & errMsg
+                set outputText to "Error: " & errMsg & discardNote
             else
-                set outputText to "Error: " & errMsg & return & "Please check that the account name is correct and the email exists."
-                if replyWindowID is not missing value then set outputText to outputText & return & "Any reply window this call still had open was closed without saving."
+                set outputText to "Error: " & errMsg & return & "Please check that the account name is correct and the email exists." & discardNote
             end if
         end try
     end tell
@@ -2403,7 +2443,7 @@ def forward_email(
                 -- Mail would paste twice (rendered + literal tags).
                 {_html_to_pasteboard_script(fwd_html_temp_path)}
 
-                {_require_body_focus_script("forwardWindowID", "forward", window_closed=True)}
+                {_require_body_focus_script("forwardWindowID", "forward", discarded=True)}
 
                 tell application "System Events"
                     tell process "Mail"
@@ -2431,11 +2471,7 @@ def forward_email(
             end try"""
 
     if mode == "send":
-        # A sent message closes its window; one still open means the send
-        # did not go through, so don't report success.
-        finish_script = "send forwardMessage\n" + _await_send_completed_script(
-            "forwardWindowID"
-        )
+        finish_script = _send_and_confirm_script("forwardMessage", "forwardWindowID")
         success_text = "Email forwarded successfully."
     else:  # open: leave Mail's compose window up for review
         finish_script = "set visible of forwardMessage to true\n            activate"
@@ -2453,7 +2489,9 @@ use scripting additions
     script = f'''{use_frameworks}
 tell application "Mail"
     set outputText to "{header_text}" & return & return
+    set forwardMessage to missing value
     set forwardWindowID to missing value
+    set sendAttempted to false
 
     try
         set targetAccount to account "{safe_account}"
@@ -2517,12 +2555,10 @@ tell application "Mail"
                 {fwd_html_cleanup_script}
             end try
             {fwd_clipboard_restore_on_error}
-            -- Discard a half-built forward, but only the window this script opened.
-            {_close_own_window_script("forwardWindowID")}
+            -- Discard a half-built forward, but only the one this script created.
+            {_discard_own_message_script("forwardMessage", "forwardWindowID", "forward")}
             if errMsg is "{_NOT_SENT_MARKER}" then return "{_NOT_SENT_MARKER}"
-            if errMsg starts with "{_NO_BODY_FOCUS_PREFIX}" then return "Error: " & errMsg
-            if forwardWindowID is not missing value then return "Error: " & errMsg & return & "Any forward window this call still had open was closed without saving."
-            return "Error: " & errMsg
+            return "Error: " & errMsg & discardNote
         end try
 
         return outputText
@@ -2549,7 +2585,7 @@ tell application "Mail"
         else:
             output_text = run_applescript(script)
         return _compose_window_failure(output_text, "forward") or output_text
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, AppleScriptTimeout):
         if mode == "send":
             return (
                 "Error: Forward script timed out. The forward may or may not "
