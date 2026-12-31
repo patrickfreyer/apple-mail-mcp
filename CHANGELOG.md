@@ -7,15 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-- `forward_email` with a `message` pasted the note into the To field, replacing the recipient, and still reported success: Mail 16 puts the cursor there in a new forward. Forwards, replies and HTML messages now move the cursor to the body right before pasting and confirm that it is there, in their own window and with Mail in front. Otherwise nothing is sent and the result says so. This also covers another window or app coming to the front just before the paste, which put the text in the wrong message or nowhere.
-- `forward_email` in send and open modes now finds a localized inbox (e.g. "Bandeja de entrada" on a Spanish Exchange account) and nested mailbox paths, as replies and forward drafts already did.
-- Replies stopped with "Could not identify the reply's own window (3 new Mail windows appeared)" when Mail was in full screen, because its split view dividers count as windows. They are now ignored, also by forwards, HTML messages and `compose_email(mode="open")`.
-- `compose_email(mode="open")` with a plain-text body and no attachments no longer shows the text as a quotation (coloured in Apple Mail, `> ` in plain text). Mail 16 quotes any body set through AppleScript, so the window is now opened with Mail's `mailto` command and the sender is picked in its From menu. Picking it needs the Accessibility permission, a subject, and no other window with the same title; otherwise no sender is changed and the result asks you to check it. Mail may add the account's default signature to that window. The other plain-text modes still quote the body and now say so in their result (#88, #173 by @dvdsosa).
+## [3.4.0] - 2026-12-30
 
-## [3.4.0] - 2026-12-23
-
-Prepares the plugin for the Claude plugin directory. Also includes reply drafts that no longer close the frontmost Mail window, windowless, id-addressed drafts, forward draft/open modes, faster bounded `body_text` search, trash by message id and Codex setup docs.
+Prepares the plugin for the Claude plugin directory. Also includes forwards that keep their recipient when you add a note, reply drafts that no longer close the frontmost Mail window, windowless, id-addressed drafts, forward draft/open modes, faster bounded `body_text` search, trash by message id and Codex setup docs.
 
 ### Added
 - Every tool now carries MCP safety annotations (`title`, `readOnlyHint`,
@@ -44,6 +38,10 @@ Prepares the plugin for the Claude plugin directory. Also includes reply drafts 
 - Docs: README setup instructions for Codex (CLI, desktop app and IDE extension) via `codex mcp add` or `~/.codex/config.toml` (#142 by @YassineElbouchaibi).
 
 ### Fixed
+- `forward_email` with a `message` pasted the note into the To field, replacing the recipient, and still reported success: Mail 16 puts the cursor there in a new forward. Forwards, replies and HTML messages now move the cursor to the body right before pasting and confirm that it is there, in their own window and with Mail in front. Otherwise nothing is sent and the result says so. This also covers another window or app coming to the front just before the paste, which put the text in the wrong message or nowhere (#176 by @dvdsosa, also reported by @jimmyjayp).
+- `forward_email` in send and open modes now finds a localized inbox (e.g. "Bandeja de entrada" on a Spanish Exchange account) and nested mailbox paths, as replies and forward drafts already did (#176 by @dvdsosa).
+- Replies stopped with "Could not identify the reply's own window (3 new Mail windows appeared)" when Mail was in full screen, because its split view dividers count as windows. They are now ignored, also by forwards, HTML messages and `compose_email(mode="open")` (#178 reported by @wraithfive, #176 by @dvdsosa).
+- `compose_email(mode="open")` with a plain-text body and no attachments no longer shows the text as a quotation (coloured in Apple Mail, `> ` in plain text). Mail 16 quotes any body set through AppleScript, so the window is now opened with Mail's `mailto` command and the sender is picked in its From menu. Picking it needs the Accessibility permission, a subject, and no other window with the same title; otherwise no sender is changed and the result asks you to check it. Mail may add the account's default signature to that window. The other plain-text modes still quote the body and now say so in their result (#88, #173 by @dvdsosa).
 - `reply_to_email` never found the reply's own window, so every reply (send, draft and open) stopped with "Could not identify the reply's own window (0 new Mail windows appeared)" and nothing was pasted. The window capture from #160 iterated the bare `(id of every window)` reference, which Mail rejects ("Can't make item 1 of id of every window into type specifier"), and a `try` hid the error. The ids are now copied into a list first (#170, #171 by @dvdsosa).
 - `reply_to_email(mode="draft")` left the reply open behind Mail's "Save this message as a draft?" prompt instead of saving it: on Mail 16, `close window ... saving yes` asks rather than saves. The reply is now saved with `save` after the paste and its own window closed with `saving no`; if the save fails, the window stays open and the call returns an error (#170, #171 by @dvdsosa).
 - Reply draft verification, and tools that take a `mailbox` argument, now find `"Drafts"` under its localized name (`Borradores`, `Brouillons`, `Entwürfe`, ...), as they already did for `"INBOX"`, so reply drafts on Exchange or non-English accounts can be verified (#170, #171 by @dvdsosa).
