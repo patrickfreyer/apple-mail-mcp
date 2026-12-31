@@ -168,13 +168,38 @@ class ReplyWindowFailureTests(unittest.TestCase):
         # A send may have gone out before the timeout: never invite a blind retry.
         self.assertIn("may or may not have been sent", result)
 
-    def test_timeout_outside_send_mode_makes_no_claim_about_sending(self):
+    def test_draft_timeout_says_the_draft_may_be_saved(self):
         with patch(
             "apple_mail_mcp.tools.compose.subprocess.run",
             side_effect=subprocess.TimeoutExpired("osascript", 45),
         ):
-            result = _reply(mode="draft")
-        self.assertEqual(result, "Error: Reply script timed out")
+            draft = _reply(mode="draft")
+            opened = _reply(mode="open")
+            html = compose_tools.compose_email(
+                account="Work", to="b@example.com", subject="S", body="B",
+                body_html="<p>B</p>", mode="draft",
+            )
+        with patch(
+            "apple_mail_mcp.tools.compose.run_applescript",
+            side_effect=compose_tools.AppleScriptTimeout("timed out"),
+        ):
+            forward = compose_tools.forward_email(
+                account="Work", subject_keyword="S", to="b@example.com", mode="draft"
+            )
+        for result in (draft, html, forward):
+            self.assertTrue(result.startswith("Error:"), result)
+            self.assertIn("may already be saved", result)
+        for result in (draft, opened, html, forward):
+            self.assertNotIn("been sent", result)
+
+    def test_timeout_while_checking_the_saved_draft_says_it_is_saved(self):
+        with patch(
+            "apple_mail_mcp.tools.compose.get_email_source",
+            side_effect=compose_tools.AppleScriptTimeout("timed out"),
+        ):
+            result = compose_tools._verify_saved_reply_body("Work", "id@x", "Body")
+        self.assertTrue(result.startswith("Status: FAILED"), result)
+        self.assertIn("saved draft timed out. Check Drafts before retrying", result)
 
     def test_forward_send_timeout_says_it_may_have_been_sent(self):
         with patch(
