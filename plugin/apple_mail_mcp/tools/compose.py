@@ -72,20 +72,14 @@ def _message_id_spellings(internet_message_id):
 def _send_and_confirm_script(message_var, id_var):
     """AppleScript (inside `tell application "Mail"`) that sends a message and
     checks that Mail took it. A sent message closes its compose window; if the
-    window with `id_var` is still there after ~5s, or Mail's `send` answers
-    false, the send is not confirmed, so raise `_NOT_SENT_MARKER` instead of
-    letting the caller report success.
+    window with `id_var` is still there after ~5s the send is not confirmed, so
+    raise `_NOT_SENT_MARKER` instead of letting the caller report success.
 
     `sendAttempted` tells the error handler that the message may be on its way
     whatever fails from here on. Only "no such window" (-1728) counts as
     closed: any other error says nothing about the window."""
     return f"""set sendAttempted to true
             send {message_var}
-            set sendAnswer to missing value
-            try
-                set sendAnswer to result
-            end try
-            if sendAnswer is false then error "{_NOT_SENT_MARKER}"
             set stillOpen to true
             repeat 50 times
                 try

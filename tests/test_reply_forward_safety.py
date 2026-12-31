@@ -546,7 +546,6 @@ class SendNotCompletedTests(unittest.TestCase):
     def test_only_a_missing_window_counts_as_sent(self):
         for script in self._scripts():
             self.assertIn("if probeError is -1728 then set stillOpen to false", script)
-            self.assertIn("if sendAnswer is false then error", script)
 
     def test_draft_and_open_modes_have_no_send_check(self):
         for mode in ("draft", "open"):
