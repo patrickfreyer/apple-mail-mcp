@@ -1259,7 +1259,7 @@ class ReplyDraftVerificationTests(unittest.TestCase):
         ):
             compose_tools.reply_to_email("Work", "test", "Reply", send=False)
         script = mock_run.call_args.kwargs["input"].decode("utf-8")
-        self.assertIn("set priorDraftIDs to id of every message of draftMailbox", script)
+        self.assertIn("set priorDraftIDs to id of every message of drafts mailbox", script)
         self.assertLess(script.index("set priorDraftIDs"), script.index("set replyMessage to reply"))
         self.assertIn("whose subject is savedReplySubject", script)
         self.assertIn("priorDraftIDs does not contain", script)
@@ -1279,15 +1279,13 @@ class ReplyDraftVerificationTests(unittest.TestCase):
     def test_drafts_snapshot_has_its_own_try(self):
         """A missing "Drafts" mailbox must not abort the reply itself."""
         script = self._draft_script()
-        snapshot = script.index("set priorDraftIDs to id of every message of draftMailbox")
+        snapshot = script.index("set priorDraftIDs to id of every message of drafts mailbox")
         # The bare "try" line that opens the snapshot's guarded block.
         own_try = script.index("\n            try\n", script.index("set draftSnapshotOK to false"))
-        self.assertLess(own_try, script.index("set draftMailbox to mailbox"))
         main_try_end = script.index("on error errMsg")
         # Defaults are set before the guarded block, so later code always sees them.
         self.assertLess(script.index("set priorDraftIDs to {}"), own_try)
         self.assertLess(script.index("set draftSnapshotOK to false"), own_try)
-        self.assertLess(script.index("set draftMailbox to missing value"), own_try)
         # The snapshot's own try closes before the reply is created.
         own_end = script.index("end try", snapshot)
         self.assertLess(snapshot, script.index("set draftSnapshotOK to true"))
@@ -1612,13 +1610,14 @@ class ReplyWindowTargetingTests(unittest.TestCase):
                 self.assertLess(copy, loop)
                 self.assertLess(loop, script.index(self.CAPTURE))
 
-    def test_draft_snapshot_finds_a_localized_drafts_mailbox(self):
-        # An Exchange account on a Spanish system has "Borradores", not
-        # "Drafts"; without a fallback the draft could not be verified.
+    def test_saved_reply_is_looked_up_in_the_unified_drafts_mailbox(self):
+        # Unlike a mailbox name, `drafts mailbox` needs no localized names and
+        # can't resolve to Gmail's empty second "Drafts" (#180).
         script = self._render(mode="draft")
-        snapshot = script[: script.index("set priorDraftIDs to id of every message of draftMailbox")]
-        self.assertIn("__mailboxLookupName", snapshot)
-        self.assertIn('"Borradores"', snapshot)
+        self.assertNotIn("draftMailbox", script)
+        lookup = script.index("get messages of drafts mailbox whose subject is savedReplySubject")
+        account_check = script.index("candidateAccountID is (id of targetAccount)", lookup)
+        self.assertLess(account_check, script.index("set end of newDraftMessageIDs", lookup))
 
     def test_unidentified_window_error_skips_the_account_name_hint(self):
         script = self._render(mode="send")

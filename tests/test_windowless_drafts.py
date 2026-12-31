@@ -88,7 +88,44 @@ class ManageDraftsByIdTests(WindowlessDraftMixin, unittest.TestCase):
         _, scripts = _capture(
             lambda: compose_tools.manage_drafts(account="Work", action="list")
         )
-        self.assertIn('"   ID: " & (id of aDraft)', scripts[-1])
+        script = scripts[-1]
+        self.assertIn('"   ID: " & (item draftIndex of accountDraftIDs)', script)
+        # One read per property, not per draft (249 drafts took 27 s, #180).
+        self.assertIn("subject of every message of drafts mailbox", script)
+        self.assertIn("date sent of every message of drafts mailbox", script)
+
+    def test_every_action_filters_the_unified_drafts_by_account(self):
+        # `mailbox "Drafts" of account` can be Gmail's empty second one (#180).
+        for action in ("list", "open", "delete", "send"):
+            with self.subTest(action=action):
+                kwargs = {} if action == "list" else {"draft_subject": "Hello"}
+                _, scripts = _capture(
+                    lambda action=action, kwargs=kwargs: compose_tools.manage_drafts(
+                        account="Work", action=action, **kwargs
+                    )
+                )
+                script = scripts[-1]
+                self.assertNotIn('mailbox "Drafts"', script)
+                self.assertIn("id of account of mailbox of every message of drafts mailbox", script)
+                self.assertIn("item draftIndex of allDraftAccounts is targetAccountID", script)
+                # The bulk lists are only used if Drafts didn't change meanwhile.
+                self.assertIn("if draftIDsAfter is allDraftIDs", script)
+
+    def test_a_draft_of_another_account_is_never_acted_on(self):
+        for action, verb in (("open", "open"), ("delete", "delete"), ("send", "send")):
+            for target in ({"draft_id": "123"}, {"draft_subject": "Hello"}):
+                with self.subTest(action=action, target=target):
+                    _, scripts = _capture(
+                        lambda action=action, target=target: compose_tools.manage_drafts(
+                            account="Work", action=action, **target
+                        )
+                    )
+                    script = scripts[-1]
+                    listed = script.index("if accountDraftIDs contains candidateDraftID")
+                    checked = script.index(
+                        "(id of account of mailbox of foundDraft) is not targetAccountID", listed
+                    )
+                    self.assertLess(checked, script.index(f"{verb} foundDraft", checked))
 
     def test_create_saves_and_reports_id(self):
         _, scripts = _capture(
@@ -113,9 +150,8 @@ class ManageDraftsByIdTests(WindowlessDraftMixin, unittest.TestCase):
                     )
                 )
                 script = scripts[-1]
-                self.assertIn("«class mssg» id 123 of draftsMailbox", script)
-                self.assertIn("get id of foundDraft", script)
-                self.assertNotIn("every message of draftsMailbox", script)
+                self.assertIn("set candidateDraftIDs to {123}", script)
+                self.assertNotIn("whose subject contains", script)
                 self.assertIn("No draft found matching: id 123", script)
 
     def test_subject_lookup_still_works(self):
@@ -126,7 +162,7 @@ class ManageDraftsByIdTests(WindowlessDraftMixin, unittest.TestCase):
         )
         script = scripts[-1]
         self.assertIn('contains "Say \\"hi\\""', script)
-        self.assertNotIn("«class mssg»", script)
+        self.assertNotIn("set candidateDraftIDs to {", script)
 
     def test_rejects_non_numeric_draft_id(self):
         result, scripts = _capture(
