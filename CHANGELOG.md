@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `reply_to_email` and `forward_email` check after sending that the compose window is gone. If it is still open after 5 seconds, or Mail reports an error once the send has started, they leave the message alone and ask you to check the Outbox and Sent before retrying, instead of reporting success or a failure that invites a second send. When the text can't be inserted, the half-built message is now closed without Mail's "Save this message as a draft?" prompt, and the result says if its window is still open. `reply_to_email` refuses to send or save a reply with no text and no attachments before touching Mail. A timeout in send mode now says the message may have gone out, and a draft that was saved but can't be looked up is no longer reported as an error (#163 by @herbeckrobin, toward #80).
+
 ## [3.4.0] - 2026-12-30
 
 Prepares the plugin for the Claude plugin directory. Also includes forwards that keep their recipient when you add a note, reply drafts that no longer close the frontmost Mail window, windowless, id-addressed drafts, forward draft/open modes, faster bounded `body_text` search, trash by message id and Codex setup docs.
