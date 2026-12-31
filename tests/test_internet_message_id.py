@@ -237,5 +237,22 @@ class ResultMappingTests(unittest.TestCase):
         self.assertNotIn("Reply saved as draft!", result)
 
 
+
+class KeywordLookupTests(unittest.TestCase):
+    def test_keyword_match_is_not_a_reference_by_position(self):
+        script = compose_tools._find_message_script(None, "Budget", "box")
+        self.assertIn("set candidateMessages to (get every message of box)", script)
+        self.assertIn("set foundMessage to contents of aMessage", script)
+
+    def test_send_needs_a_real_recipient(self):
+        with patch("apple_mail_mcp.tools.compose.run_applescript") as run:
+            for to in ("", " ", " , "):
+                result = compose_tools.forward_email(
+                    account="Work", to=to, subject_keyword="Budget"
+                )
+                self.assertTrue(result.startswith("Error:"))
+        run.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

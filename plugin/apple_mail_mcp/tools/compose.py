@@ -824,10 +824,13 @@ def _find_message_script(
     return f"""
         set ambiguousCount to 0
         set {found_var} to missing value
-        repeat with aMessage in (every message of {mailbox_var})
+        -- Loop over a fixed list and keep the message itself: a reference by
+        -- position would point to another message once new mail arrives.
+        set candidateMessages to (get every message of {mailbox_var})
+        repeat with aMessage in candidateMessages
             try
                 if subject of aMessage contains "{escape_applescript(subject_keyword)}" then
-                    set {found_var} to aMessage
+                    set {found_var} to contents of aMessage
                     exit repeat
                 end if
             end try
@@ -2351,7 +2354,7 @@ def forward_email(
     if not message_id and not spellings and not subject_keyword.strip():
         return "Error: subject_keyword, message_id or internet_message_id is required"
     # A draft or an opened forward can be addressed later in Mail, as before.
-    if mode == "send" and not to.strip():
+    if mode == "send" and not to.replace(",", " ").strip():
         return "Error: 'to' is required to send a forward."
 
     message = _strip_cdata_wrappers(message)
