@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- `reply_to_email` and `forward_email` no longer claim a send that wasn't confirmed: after sending, both check that the compose window is gone. If it is still open after 5 seconds they say so, leave it open and ask you to check it and Sent before retrying. When the text can't be inserted, the half-built window is now closed by id instead of being left open. `reply_to_email` refuses to send or save a reply with no text and no attachments before touching Mail. A timeout in send mode now says the message may have gone out (#163 by @herbeckrobin, toward #80).
+- `reply_to_email` and `forward_email` check after sending that the compose window is gone. If it is still open after 5 seconds, or Mail reports an error once the send has started, they leave the message alone and ask you to check the Outbox and Sent before retrying, instead of reporting success or a failure that invites a second send. When the text can't be inserted, the half-built message is now closed without Mail's "Save this message as a draft?" prompt, and the result says if its window is still open. `reply_to_email` refuses to send or save a reply with no text and no attachments before touching Mail. A timeout in send mode now says the message may have gone out, and a draft that was saved but can't be looked up is no longer reported as an error (#163 by @herbeckrobin, toward #80).
 
 ## [3.4.0] - 2026-12-30
 

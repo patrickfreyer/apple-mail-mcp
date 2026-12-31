@@ -232,6 +232,11 @@ def _sanitize_for_json(text: str) -> str:
     return "".join(ch for ch in text if ch in ("\n", "\t") or (ord(ch) >= 32))
 
 
+class AppleScriptTimeout(Exception):
+    """osascript was killed at its time limit. What it asked Mail to do may
+    still have happened."""
+
+
 def run_applescript(script: str, timeout: int = 120) -> str:
     """Execute AppleScript via stdin pipe for reliable multi-line handling.
 
@@ -274,7 +279,7 @@ def run_applescript(script: str, timeout: int = 120) -> str:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-            raise Exception("AppleScript execution timed out")
+            raise AppleScriptTimeout("AppleScript execution timed out")
         except Exception as e:
             raise Exception(f"AppleScript execution failed: {str(e)}")
         finally:

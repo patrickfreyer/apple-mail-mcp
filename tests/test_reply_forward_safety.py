@@ -186,6 +186,17 @@ class ReplyWindowFailureTests(unittest.TestCase):
             )
         self.assertIn("may or may not have been sent", result)
 
+    def test_forward_without_note_timeout_says_it_may_have_been_sent(self):
+        # This path goes through the real run_applescript, not subprocess.run.
+        process = MagicMock()
+        process.communicate.side_effect = subprocess.TimeoutExpired("osascript", 120)
+        with patch("apple_mail_mcp.core._popen_factory", return_value=process):
+            result = compose_tools.forward_email(
+                account="Work", subject_keyword="Budget", to="b@example.com"
+            )
+        self.assertTrue(result.startswith("Error:"))
+        self.assertIn("may or may not have been sent", result)
+
     def test_open_mode_allows_an_empty_body(self):
         with patch(
             "apple_mail_mcp.tools.compose.subprocess.run",
@@ -385,6 +396,13 @@ class ComposeScriptStructureTests(unittest.TestCase):
         self.assertIn(f'error "{prefix}: " & saveErr', script)
         self.assertIn(f'and not (errMsg starts with "{prefix}") then', script)
 
+    def test_a_failed_draft_lookup_is_not_a_failed_save(self):
+        script = self._reply_script("draft")
+        saved = script.index("save replyMessage")
+        lookup = script.index("if draftSnapshotOK then", saved)
+        self.assertIn("try\n", script[script.index("set savedDraftMessageID", saved):lookup])
+        self.assertIn("on error identityError", script[lookup:])
+
     def test_reply_focus_check_precedes_paste_and_send(self):
         script = self._reply_script("send")
         focus = script.index("if not my ammcpFocusBody(replyWindowID)")
@@ -426,18 +444,18 @@ class ComposeScriptStructureTests(unittest.TestCase):
         for name, script in (("reply", reply), ("forward", forward)):
             with self.subTest(tool=name):
                 raised = script.index(compose_tools._NO_BODY_FOCUS_PREFIX)
+                # What became of the window is only known after closing it.
                 message = script[raised:script.index("\n", raised)]
-                self.assertIn("window was closed without saving", message)
+                self.assertNotIn("closed without saving", message)
                 self.assertNotIn("left open", message)
                 handler = script.index("on error errMsg\n", raised)
-                closed = script.index(f"close (window id {name}WindowID) saving no", handler)
-                self.assertLess(
-                    closed,
-                    script.index(
-                        f'errMsg starts with "{compose_tools._NO_BODY_FOCUS_PREFIX}"',
-                        handler,
-                    ),
-                )
+                # Mail 16 answers `close window ... saving no` with a "Save
+                # this message as a draft?" prompt; closing the message doesn't.
+                closed = script.index(f"close {name}Message saving no", handler)
+                self.assertNotIn(f"close (window id {name}WindowID)", script)
+                probe = script.index("if windowGone then exit repeat", closed)
+                claim = script.index("was closed without saving", probe)
+                self.assertLess(claim, script.index("& discardNote", handler))
 
 
 NOT_SENT = compose_tools._NOT_SENT_MARKER
@@ -514,10 +532,19 @@ class SendNotCompletedTests(unittest.TestCase):
                 )
                 self.assertIn(f'errMsg is "{NOT_SENT}"', script)
                 # An unconfirmed send must not close (and discard) the window.
-                self.assertIn(
-                    f'is not missing value and errMsg is not "{NOT_SENT}" and not (',
-                    script,
-                )
+                # The same goes for any other error once `send` was issued.
+                handler = script.index("on error errMsg\n")
+                self.assertLess(script.index("set sendAttempted to true"), script.index(send))
+                guard = script.index("if sendAttempted then", handler)
+                other = script.index("else if", guard)
+                self.assertIn(f'set errMsg to "{NOT_SENT}"', script[guard:other])
+                self.assertNotIn("close ", script[guard:other])
+                self.assertLess(other, script.index(f"close {name}Message", handler))
+
+    def test_only_a_missing_window_counts_as_sent(self):
+        for script in self._scripts():
+            self.assertIn("if probeError is -1728 then set stillOpen to false", script)
+            self.assertIn("if sendAnswer is false then error", script)
 
     def test_draft_and_open_modes_have_no_send_check(self):
         for mode in ("draft", "open"):
