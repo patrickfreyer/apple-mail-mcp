@@ -241,7 +241,9 @@ class ResultMappingTests(unittest.TestCase):
 class KeywordLookupTests(unittest.TestCase):
     def test_keyword_match_is_not_a_reference_by_position(self):
         script = compose_tools._find_message_script(None, "Budget", "box")
-        self.assertIn("set candidateMessages to (get every message of box)", script)
+        self.assertIn("(get messages batchStart thru batchEnd of box)", script)
+        # Listing a whole large inbox takes seconds (#179).
+        self.assertNotIn("every message of box", script)
         self.assertIn("set foundMessage to contents of aMessage", script)
 
     def test_send_needs_a_real_recipient(self):

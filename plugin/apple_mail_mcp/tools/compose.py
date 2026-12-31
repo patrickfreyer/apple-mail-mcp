@@ -13,6 +13,7 @@ from urllib.parse import quote
 
 from apple_mail_mcp.annotations import local_write, sends_mail
 from apple_mail_mcp import server
+from apple_mail_mcp.clipboard import ClipboardGuard, count_path_for
 from apple_mail_mcp.server import mcp
 from apple_mail_mcp.paths import validate_read_path, validate_write_path
 from apple_mail_mcp.tools.raw_source import get_email_source
@@ -344,7 +345,11 @@ else
     -- Conversion failed (malformed HTML): fall back to pasting the raw string
     -- as plain text so the body is never silently empty.
     {pb_var}'s setString:htmlString forType:(current application's NSPasteboardTypeString)
-end if"""
+end if
+-- Lets Python restore the clipboard if this script is killed (ClipboardGuard).
+try
+    do shell script "echo " & (({pb_var}'s changeCount()) as integer) & " > '{count_path_for(html_temp_path)}'"
+end try"""
 
 
 def _prepare_rich_bodies(subject, text_body, html_body):
@@ -504,6 +509,22 @@ def create_rich_email_draft(
         "Note: Prefer this `.eml` workflow for HTML email drafts; Mail renders it more reliably than raw HTML injected via AppleScript content."
     )
     return "\n".join(output_lines)
+
+
+def _run_paste_script(script: str, clipboard: ClipboardGuard):
+    """Run a script that pastes through the clipboard. Call it while holding
+    ``mail_automation_lock``: after a timeout the clipboard is restored before
+    the lock is released, so it can't get in the way of another call's paste."""
+    try:
+        return subprocess.run(
+            ["osascript", "-"],
+            input=script.encode("utf-8"),
+            capture_output=True,
+            timeout=45,
+        )
+    except subprocess.TimeoutExpired:
+        clipboard.restore_after_timeout()
+        raise
 
 
 def _send_html_email(
@@ -698,14 +719,11 @@ if failure is not missing value then error failure
 return "{success_text}"
 {_FOCUS_BODY_HANDLERS}'''
 
+    clipboard = None
     try:
         with mail_automation_lock():
-            result = subprocess.run(
-                ["osascript", "-"],
-                input=script.encode("utf-8"),
-                capture_output=True,
-                timeout=45,
-            )
+            clipboard = ClipboardGuard(html_temp_path)
+            result = _run_paste_script(script, clipboard)
         if result.returncode != 0:
             stderr = result.stderr.decode("utf-8", errors="replace").strip()
             return f"Error sending HTML email: {stderr}"
@@ -720,10 +738,26 @@ return "{success_text}"
             confirm += f"\nAttachments:\n{attachment_info.rstrip()}"
         return confirm
     except subprocess.TimeoutExpired:
-        return "Error: HTML email script timed out"
+        if mode == "send":
+            return (
+                "Error: HTML email script timed out. The email may or may not have "
+                "been sent; check the Outbox and Sent mailboxes and any open "
+                "message window before retrying."
+            )
+        if mode == "draft":
+            return (
+                "Error: HTML email script timed out. The draft may already be "
+                "saved; check Drafts and any open message window before retrying."
+            )
+        return (
+            "Error: HTML email script timed out. The message may already be open "
+            "in Mail; check there before retrying."
+        )
     except TimeoutError:
         return MAIL_AUTOMATION_BUSY_ERROR
     finally:
+        if clipboard:
+            clipboard.cleanup()
         if os.path.exists(html_temp_path):
             os.unlink(html_temp_path)
 
@@ -772,6 +806,10 @@ def _normalize_message_id(message_id) -> Tuple[Optional[str], Optional[str]]:
     return message_id, None
 
 
+# Messages read per step when a message is looked up by subject.
+_LOOKUP_BATCH_SIZE = 200
+
+
 def _find_message_script(
     message_id: Optional[str],
     subject_keyword: str,
@@ -818,16 +856,33 @@ def _find_message_script(
     return f"""
         set ambiguousCount to 0
         set {found_var} to missing value
-        -- Loop over a fixed list and keep the message itself: a reference by
-        -- position would point to another message once new mail arrives.
-        set candidateMessages to (get every message of {mailbox_var})
-        repeat with aMessage in candidateMessages
+        -- Read the mailbox in batches from the top: listing all of a large
+        -- inbox takes seconds even when the match is near the top (#179).
+        -- Each batch is a fixed list, and the message itself is kept: a
+        -- reference by position would point to another one once mail arrives.
+        set mailboxSize to count of messages of {mailbox_var}
+        set batchStart to 1
+        repeat while batchStart is less than or equal to mailboxSize and {found_var} is missing value
+            set batchEnd to batchStart + {_LOOKUP_BATCH_SIZE - 1}
+            if batchEnd is greater than mailboxSize then set batchEnd to mailboxSize
+            set candidateMessages to {{}}
             try
-                if subject of aMessage contains "{escape_applescript(subject_keyword)}" then
-                    set {found_var} to contents of aMessage
-                    exit repeat
-                end if
+                set candidateMessages to (get messages batchStart thru batchEnd of {mailbox_var})
+            on error
+                -- The mailbox shrank meanwhile, so the range no longer exists.
+                set mailboxSize to count of messages of {mailbox_var}
+                if batchEnd is greater than mailboxSize then set batchEnd to mailboxSize
+                if batchStart is less than or equal to batchEnd then set candidateMessages to (get messages batchStart thru batchEnd of {mailbox_var})
             end try
+            repeat with aMessage in candidateMessages
+                try
+                    if subject of aMessage contains "{escape_applescript(subject_keyword)}" then
+                        set {found_var} to contents of aMessage
+                        exit repeat
+                    end if
+                end try
+            end repeat
+            set batchStart to batchStart + {_LOOKUP_BATCH_SIZE}
         end repeat"""
 
 
@@ -1237,6 +1292,11 @@ def _verify_saved_reply_body(
     try:
         raw_source = get_email_source(
             account=account, message_id=message_id, mailbox="Drafts"
+        )
+    except AppleScriptTimeout:
+        return (
+            "Status: FAILED — Verification: re-reading the saved draft timed out. "
+            "Check Drafts before retrying."
         )
     except TimeoutError:
         # The draft is already saved; a busy automation lock only prevents
@@ -1727,15 +1787,12 @@ tell application "Mail"
     """
     script += _FOCUS_BODY_HANDLERS
 
+    clipboard = None
     try:
         # Use osascript directly for AppleScriptObjC (use framework) support
         with mail_automation_lock():
-            result = subprocess.run(
-                ["osascript", "-"],
-                input=script.encode("utf-8"),
-                capture_output=True,
-                timeout=45,
-            )
+            clipboard = ClipboardGuard(html_temp_path)
+            result = _run_paste_script(script, clipboard)
         if result.returncode != 0:
             stderr = result.stderr.decode("utf-8", errors="replace").strip()
             return f"Error in reply: {stderr}"
@@ -1771,10 +1828,20 @@ tell application "Mail"
                 "Error: Reply script timed out. The reply may or may not have "
                 "been sent; check the Sent mailbox before retrying."
             )
-        return "Error: Reply script timed out"
+        if effective_mode == "draft":
+            return (
+                "Error: Reply script timed out. The draft may already be saved; "
+                "check Drafts and any open reply window before retrying."
+            )
+        return (
+            "Error: Reply script timed out. The reply may already be open in "
+            "Mail; check there before retrying."
+        )
     except TimeoutError:
         return MAIL_AUTOMATION_BUSY_ERROR
     finally:
+        if clipboard:
+            clipboard.cleanup()
         # Belt-and-suspenders cleanup in case AppleScript didn't run
         if os.path.exists(body_temp_path):
             os.unlink(body_temp_path)
@@ -2376,6 +2443,11 @@ end tell
     try:
         output_text = run_applescript(script)
         return _compose_window_failure(output_text, "forward") or output_text
+    except AppleScriptTimeout:
+        return (
+            "Error: Forward script timed out. The draft may already be saved; "
+            "check Drafts before retrying."
+        )
     except TimeoutError:
         return MAIL_AUTOMATION_BUSY_ERROR
     finally:
@@ -2655,16 +2727,13 @@ tell application "Mail"
     if message:
         script += _FOCUS_BODY_HANDLERS
 
+    clipboard = None
     try:
         if message:
             # Use osascript directly for AppleScriptObjC (use framework) support
             with mail_automation_lock():
-                result = subprocess.run(
-                    ["osascript", "-"],
-                    input=script.encode("utf-8"),
-                    capture_output=True,
-                    timeout=45,
-                )
+                clipboard = ClipboardGuard(fwd_html_temp_path)
+                result = _run_paste_script(script, clipboard)
             if result.returncode != 0:
                 stderr = result.stderr.decode("utf-8", errors="replace").strip()
                 return f"Error forwarding email: {stderr}"
@@ -2678,10 +2747,15 @@ tell application "Mail"
                 "Error: Forward script timed out. The forward may or may not "
                 "have been sent; check the Sent mailbox before retrying."
             )
-        return "Error: Forward script timed out"
+        return (
+            "Error: Forward script timed out. The forward may already be open in "
+            "Mail; check there before retrying."
+        )
     except TimeoutError:
         return MAIL_AUTOMATION_BUSY_ERROR
     finally:
+        if clipboard:
+            clipboard.cleanup()
         if fwd_html_temp_path and os.path.exists(fwd_html_temp_path):
             os.unlink(fwd_html_temp_path)
 
