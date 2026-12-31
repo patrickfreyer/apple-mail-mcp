@@ -1,0 +1,24 @@
+name: Plugin pin is published
+
+# The marketplace serves main, so a release PR that is merged but never tagged
+# leaves the plugin launching a version PyPI doesn't have (#161).
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Pinned version is on PyPI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: python scripts/check_pin_published.py
