@@ -511,6 +511,22 @@ def create_rich_email_draft(
     return "\n".join(output_lines)
 
 
+def _run_paste_script(script: str, clipboard: ClipboardGuard):
+    """Run a script that pastes through the clipboard. Call it while holding
+    ``mail_automation_lock``: after a timeout the clipboard is restored before
+    the lock is released, so it can't get in the way of another call's paste."""
+    try:
+        return subprocess.run(
+            ["osascript", "-"],
+            input=script.encode("utf-8"),
+            capture_output=True,
+            timeout=45,
+        )
+    except subprocess.TimeoutExpired:
+        clipboard.restore_after_timeout()
+        raise
+
+
 def _send_html_email(
     account: str,
     to: str,
@@ -707,12 +723,7 @@ return "{success_text}"
     try:
         with mail_automation_lock():
             clipboard = ClipboardGuard(html_temp_path)
-            result = subprocess.run(
-                ["osascript", "-"],
-                input=script.encode("utf-8"),
-                capture_output=True,
-                timeout=45,
-            )
+            result = _run_paste_script(script, clipboard)
         if result.returncode != 0:
             stderr = result.stderr.decode("utf-8", errors="replace").strip()
             return f"Error sending HTML email: {stderr}"
@@ -727,7 +738,6 @@ return "{success_text}"
             confirm += f"\nAttachments:\n{attachment_info.rstrip()}"
         return confirm
     except subprocess.TimeoutExpired:
-        clipboard.restore_after_timeout()
         if mode == "send":
             return (
                 "Error: HTML email script timed out. The email may or may not have "
@@ -1687,12 +1697,7 @@ tell application "Mail"
         # Use osascript directly for AppleScriptObjC (use framework) support
         with mail_automation_lock():
             clipboard = ClipboardGuard(html_temp_path)
-            result = subprocess.run(
-                ["osascript", "-"],
-                input=script.encode("utf-8"),
-                capture_output=True,
-                timeout=45,
-            )
+            result = _run_paste_script(script, clipboard)
         if result.returncode != 0:
             stderr = result.stderr.decode("utf-8", errors="replace").strip()
             return f"Error in reply: {stderr}"
@@ -1723,7 +1728,6 @@ tell application "Mail"
             output_text = verification + "\n" + output_text
         return output_text
     except subprocess.TimeoutExpired:
-        clipboard.restore_after_timeout()
         if effective_mode == "send":
             return (
                 "Error: Reply script timed out. The reply may or may not have "
@@ -2344,6 +2348,11 @@ end tell
     try:
         output_text = run_applescript(script)
         return _compose_window_failure(output_text, "forward") or output_text
+    except AppleScriptTimeout:
+        return (
+            "Error: Forward script timed out. The draft may already be saved; "
+            "check Drafts before retrying."
+        )
     except TimeoutError:
         return MAIL_AUTOMATION_BUSY_ERROR
     finally:
@@ -2629,12 +2638,7 @@ tell application "Mail"
             # Use osascript directly for AppleScriptObjC (use framework) support
             with mail_automation_lock():
                 clipboard = ClipboardGuard(fwd_html_temp_path)
-                result = subprocess.run(
-                    ["osascript", "-"],
-                    input=script.encode("utf-8"),
-                    capture_output=True,
-                    timeout=45,
-                )
+                result = _run_paste_script(script, clipboard)
             if result.returncode != 0:
                 stderr = result.stderr.decode("utf-8", errors="replace").strip()
                 return f"Error forwarding email: {stderr}"
@@ -2643,8 +2647,6 @@ tell application "Mail"
             output_text = run_applescript(script)
         return _compose_window_failure(output_text, "forward") or output_text
     except (subprocess.TimeoutExpired, AppleScriptTimeout):
-        if clipboard:
-            clipboard.restore_after_timeout()
         if mode == "send":
             return (
                 "Error: Forward script timed out. The forward may or may not "

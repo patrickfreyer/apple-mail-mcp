@@ -179,10 +179,17 @@ class ReplyWindowFailureTests(unittest.TestCase):
                 account="Work", to="b@example.com", subject="S", body="B",
                 body_html="<p>B</p>", mode="draft",
             )
-        for result in (draft, html):
+        with patch(
+            "apple_mail_mcp.tools.compose.run_applescript",
+            side_effect=compose_tools.AppleScriptTimeout("timed out"),
+        ):
+            forward = compose_tools.forward_email(
+                account="Work", subject_keyword="S", to="b@example.com", mode="draft"
+            )
+        for result in (draft, html, forward):
             self.assertTrue(result.startswith("Error:"), result)
             self.assertIn("may already be saved", result)
-        for result in (draft, opened, html):
+        for result in (draft, opened, html, forward):
             self.assertNotIn("been sent", result)
 
     def test_forward_send_timeout_says_it_may_have_been_sent(self):

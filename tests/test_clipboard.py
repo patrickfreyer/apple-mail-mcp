@@ -1,6 +1,8 @@
 """Restoring the clipboard after a paste script was killed (#179)."""
 
+import contextlib
 import os
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -61,6 +63,39 @@ class ClipboardGuardTests(unittest.TestCase):
             self._restore(script_count="41", current_count="41", text=None),
             (False, []),
         )
+
+    def test_restores_before_another_call_can_use_the_clipboard(self):
+        events = []
+
+        @contextlib.contextmanager
+        def lock():
+            events.append("locked")
+            try:
+                yield
+            finally:
+                events.append("released")
+
+        calls = (
+            lambda: compose_tools.reply_to_email("Work", "S", "Body", mode="draft"),
+            lambda: compose_tools.forward_email("Work", "b@example.com", "S", message="FYI"),
+            lambda: compose_tools.compose_email(
+                "Work", "b@example.com", "S", "B", body_html="<p>B</p>"
+            ),
+        )
+        for call in calls:
+            events.clear()
+            with patch.object(compose_tools, "mail_automation_lock", lock), patch.object(
+                compose_tools, "ClipboardGuard"
+            ) as guard, patch(
+                "apple_mail_mcp.tools.compose.subprocess.run",
+                side_effect=subprocess.TimeoutExpired("osascript", 45),
+            ):
+                guard.return_value.restore_after_timeout.side_effect = (
+                    lambda: events.append("restored")
+                )
+                result = call()
+            self.assertIn("timed out", result)
+            self.assertEqual(events, ["locked", "restored", "released"])
 
     def test_a_missing_command_is_not_an_error(self):
         self.assertIsNone(clipboard._run(["ammcp-no-such-command"]))
